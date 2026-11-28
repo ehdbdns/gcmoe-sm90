@@ -50,7 +50,7 @@ esac
 arms+=(eco)
 if [[ ${SM90_SLOT_MATRIX:-0} == 1 ]]; then
   [[ $four == 1 && -n ${GC_MOE_SOURCE_BATCH:-} && ${GC_MOE_EP8_LINEAR:-0} == 1 ]] || exit 2
-  arms=(vanilla random rr eco8 eco12)
+  arms=(vanilla rr eco8 eco12)
   report_args+=(--slot-budgets)
 fi
 if [[ $wa_pair == 1 ]]; then arms=(vanilla eco_linear eco_linear_wa1); fi

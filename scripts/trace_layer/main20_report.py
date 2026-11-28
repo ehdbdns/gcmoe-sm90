@@ -637,7 +637,7 @@ if __name__ == "__main__":
     p.add_argument("--fine-only", action="store_true", help="five BS256 arms with full main24 audits")
     p.add_argument("--four-arms", action="store_true", help="full-model vanilla/random/rr/fine ECO with strict pair audits")
     p.add_argument("--linear-ep8", action="store_true", help="audit the shared-first four-arm linear EP8 study")
-    p.add_argument("--slot-budgets", action="store_true", help="audit the five per-rank H20 arms")
+    p.add_argument("--slot-budgets", action="store_true", help="audit the native, RR1, ECO8 and ECO12 H20 arms")
     args = p.parse_args()
     four = args.four_arms or args.linear_ep8
     report(args.root, [args.bs] if args.bs else BATCHES, True if four else args.with_linear,

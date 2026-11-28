@@ -131,8 +131,8 @@ if [[ ${SM90_IR_REFERENCE:-0} == 1 || ${SM90_AUCTION_PAIR:-0} == 1 ]]; then exit
 python3 - "$job" "$source_sharded" "${batches[@]}" <<'PY'
 import csv, os, pathlib, sys
 job = pathlib.Path(sys.argv[1])
-arms = 5 if os.getenv('SM90_SLOT_MATRIX') == '1' else 4
-for name, count in [('main_table', arms), ('pairs', arms*(arms-1)//2), ('auction', arms-3), ('layers', 40*arms)]:
+eco_arms = 2 if os.getenv('SM90_SLOT_MATRIX') == '1' else 1
+for name, count in [('main_table', 4), ('pairs', 6), ('auction', eco_arms), ('layers', 160)]:
     merged = []
     for bs in map(int, sys.argv[3:]):
         with (job/f'delivery-{bs}'/f'bs{bs}'/f'{name}.csv').open() as f:
