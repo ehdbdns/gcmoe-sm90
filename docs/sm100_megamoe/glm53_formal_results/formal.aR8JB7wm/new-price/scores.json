@@ -1,0 +1,45 @@
+{
+  "vanilla": {
+    "old_mae_pp": 0.1449111245182258,
+    "candidate_mae_pp": 0.1878380783025903,
+    "calls": 75000,
+    "moe_us": 144.36075648000002,
+    "slow_rank_to_routed_us": 19.099421439999997,
+    "slow_rank_routed_us": 102.49673088,
+    "slow_rank_tail_us": 22.764604159999998,
+    "compute_minus_dispatch_us": 0.46072330666666667,
+    "first_shared_mma_minus_first_role_us": 3.7497803733333335,
+    "first_shared_mma_minus_compute_us": 2.5578971200000002,
+    "first_shared_mma_minus_dispatch_us": 3.0186204266666667
+  },
+  "rr": {
+    "old_mae_pp": 0.11560534741431344,
+    "candidate_mae_pp": 0.13309949213265165,
+    "calls": 75000,
+    "moe_us": 147.80348885333333,
+    "slow_rank_to_routed_us": 21.015776000000002,
+    "slow_rank_routed_us": 110.30061738666666,
+    "slow_rank_tail_us": 16.487095466666666,
+    "compute_minus_dispatch_us": 0.5216539733333333,
+    "first_shared_mma_minus_first_role_us": 3.794509386666667,
+    "first_shared_mma_minus_compute_us": 2.5455720533333333,
+    "first_shared_mma_minus_dispatch_us": 3.067226026666667
+  },
+  "eco": {
+    "old_mae_pp": 0.1134856308363165,
+    "candidate_mae_pp": 0.15212600364546452,
+    "calls": 75000,
+    "moe_us": 142.72270165333333,
+    "slow_rank_to_routed_us": 25.353871786666666,
+    "slow_rank_routed_us": 102.77796565333334,
+    "slow_rank_tail_us": 14.590864213333335,
+    "compute_minus_dispatch_us": -0.0039458666666666664,
+    "first_shared_mma_minus_first_role_us": 4.295645599999999,
+    "first_shared_mma_minus_compute_us": 3.2095369066666666,
+    "first_shared_mma_minus_dispatch_us": 3.20559104,
+    "first_shared_mma_before_dispatch_pct": 0.3193333333333333,
+    "first_shared_mma_before_plan_pct": 0.03916666666666667,
+    "dispatch_before_plan_pct": 47.0055,
+    "shared_l1_dispatch_plan_overlap_us": 9.36998848
+  }
+}
