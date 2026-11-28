@@ -1,6 +1,8 @@
 """Package the GLM measurement or its failure without publishing prompts, KV or weights."""
 
 import argparse
+import csv
+import os
 import gzip
 import hashlib
 import json
@@ -28,6 +30,34 @@ def first_errors(log, output):
         output.write_text("\n".join(lines) + "\n")
 
 
+def collect_grid(grid, root, out):
+    rows = []
+    for size in (32, 64, 128):
+        job = Path((grid / f"job-{size}").read_text().strip())
+        results = job / "results"
+        if size != 128:
+            previous = job / "receipt" / job.name / "receipt.json"
+            if not previous.exists() or json.loads(previous.read_text())["exit_code"] != 0:
+                return  # Keep the final cohort's standalone receipt if an earlier cohort failed.
+        elif results.resolve() != root.resolve():
+            raise ValueError("grid index points at a different final cohort")
+        with (results / "main.csv").open() as f:
+            group = list(csv.DictReader(f))
+        if [(r["arm"], int(r["extra_slots_per_rank"])) for r in group] != [
+                ("vanilla", 0), ("rr", 1), ("eco8", 8), ("eco12", 12)]:
+            raise ValueError("incomplete slot grid")
+        for row in group:
+            if (int(row["bs"]) != size or int(row["global_streams"]) != 8 * size
+                    or row["full_native_match"] != "True"
+                    or (row["native_reused"] == "True") != (size == 32 and row["arm"] == "vanilla")):
+                raise ValueError("invalid grid row")
+            rows.append(dict(row, cohort=job.name))
+    with (out / "grid-main.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def collect(root, out, rc):
     out.mkdir(parents=True)
     receipt = {
@@ -37,6 +67,9 @@ def collect(root, out, rc):
         "complete_arms": [],
         "files": [],
     }
+    if (root / "streams-per-rank").is_file():
+        receipt["streams_per_source_rank"] = int((root / "streams-per-rank").read_text())
+        receipt["native_reused"] = receipt["streams_per_source_rank"] == 32 and (root / "resume.json").is_file()
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
@@ -96,6 +129,8 @@ def collect(root, out, rc):
                 f.seek(max(0, path.stat().st_size - 48000))
                 tail = f.read().decode(errors="replace").splitlines()[-100:]
             (out / "failure-tail.txt").write_text(re.sub(r"\S+://\S+", "[URL]", "\n".join(tail)) + "\n")
+    if rc == 0 and receipt.get("streams_per_source_rank") == 128 and os.getenv("GLM_GRID_ROOT"):
+        collect_grid(Path(os.environ["GLM_GRID_ROOT"]), root, out)
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 

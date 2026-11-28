@@ -136,7 +136,9 @@ else
 fi
 unset GC_MOE_ECO_UNIT_CFG GC_MOE_ECO_OBJECTIVE GC_MOE_ECO_BLOCK_M GC_MOE_ECO_HELPER GC_MOE_DISPATCH_SMS
 unset GC_MOE_PREFIX_DIAG GC_MOE_VANILLA_STATS_REPLAY SM90_SIX_ARM SM90_EIGHT_ARM SM90_AUCTION_PAIR
-if [[ ${GLM_REFIT4:-0} == 1 ]]; then
+if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+  export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_ECO_UNIT_CFG=249,89,1,6,0
+elif [[ ${GLM_REFIT4:-0} == 1 ]]; then
   export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_ECO_UNIT_CFG=66,74,1,6,0
   # CPU-only archive analysis. Keep its dependencies out of the CUDA interpreters.
   fit_py=''
@@ -159,7 +161,11 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ ${GLM_ECO_ONLY:-0} == 1 ]]; then
+if [[ ${GLM_GRID_SOURCE:-} == 32 ]]; then
+  export GLM_RESUME_FROM=${GLM_NATIVE32:?}
+  "$py" scripts/sm100/glm53_resume.py "$GLM_RESUME_FROM" "$root" --grid-native32
+  arms=(rr eco8 eco12)
+elif [[ ${GLM_ECO_ONLY:-0} == 1 ]]; then
   "$py" scripts/sm100/glm53_resume.py "${GLM_RESUME_FROM:?missing completed RR results}" "$root" --eco-only
   arms=(eco)
 elif [[ -n ${GLM_RESUME_FROM:-} ]]; then
@@ -214,7 +220,12 @@ GPU_ORDER
   )
 fi
 if [[ ${GLM_REFIT4:-0} == 1 ]]; then
-  grant=$("$py" - "$GLM_PRICE_REFERENCE/vanilla/result.json" "$grant" <<'ORDER'
+  if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+    reference="$repo/docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
+  else
+    reference=$GLM_PRICE_REFERENCE
+  fi
+  grant=$("$py" - "$reference/vanilla/result.json" "$grant" <<'ORDER'
 import json, sys
 expected = ["GPU-" + r["gpu"].removeprefix("GPU-") for r in json.load(open(sys.argv[1]))["setup"]]
 if len(set(expected)) != 8 or sorted(expected) != sorted(sys.argv[2].split(",")):
@@ -302,7 +313,7 @@ WARM
     retry=0
     continue
   fi
-  if [[ ${GLM_ECO_ONLY:-0} == 1 || -z ${GLM_RESUME_FROM:-} ]] || ! grep -Eq 'torch\.(cuda\.)?OutOfMemoryError: CUDA out of memory|CUDA out of memory\. Tried to allocate' "$log"; then
+  if [[ -n ${GLM_GRID_SOURCE:-} || ${GLM_ECO_ONLY:-0} == 1 || -z ${GLM_RESUME_FROM:-} ]] || ! grep -Eq 'torch\.(cuda\.)?OutOfMemoryError: CUDA out of memory|CUDA out of memory\. Tried to allocate' "$log"; then
     exit "$code"
   fi
   # Two ranks in the receipt named another PID with ~198 GiB. Under

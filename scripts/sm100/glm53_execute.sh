@@ -4,7 +4,13 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL
+unset GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --source-grid ]]; then
+  [[ $# == 4 && $3 =~ ^(32|64|128)$ ]] || { echo 'expected --source-grid 32|64|128 native32-results' >&2; exit 2; }
+  export GLM_GRID_SOURCE=$3 GLM_SLOT_BUDGETS=1 GLM_REFIT4=1 GLM_NATIVE32=$4
+  unset GLM_LAUNCH_REFERENCE GLM_PRICE_REFERENCE
+  set -- "$1"
+fi
 if [[ ${2:-} == --refit4 || ${2:-} == --slot-budgets ]]; then
   if [[ $2 == --slot-budgets ]]; then export GLM_SLOT_BUDGETS=1; fi
   [[ $# == 3 ]] || { echo "expected --refit4 previous-three-arm-results" >&2; exit 2; }
@@ -31,6 +37,9 @@ results="$job/results"
 dest="$job/receipt/$(basename "$job")"
 test -r "$repo/SOURCE_REVISION"
 mkdir "$results"
+if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+  echo "$GLM_GRID_SOURCE" > "$results/streams-per-rank"
+fi
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then echo '["vanilla","rr","eco8","eco12"]' > "$results/scheduled-arms.json"; fi
 # Serialize this task even while preparing on CPU, including across login accounts.
 lock=/tmp/gcmoe-glm53-bs256-execution.lock
@@ -39,7 +48,11 @@ exec 8<"$lock"
 rc=0
 (
   set -euo pipefail
-  flock -n 8 || { echo "An existing GLM BS256 executor is active on this node."; exit 75; }
+  if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+    flock 8
+  else
+    flock -n 8 || { echo "An existing GLM executor is active on this node."; exit 75; }
+  fi
   active=$(pgrep -af '^([^ ]*/)?bash[[:space:]]+([^ ]*/)?run_glm53_three[.]sh([[:space:]]|$)' || true)
   if [[ -n $active ]]; then
     echo "An earlier formal launcher is active: $active"
@@ -52,5 +65,11 @@ rc=0
 if [[ ! -f $results/revision ]]; then cp "$repo/SOURCE_REVISION" "$results/revision"; fi
 python3 "$repo/scripts/sm100/glm53_receipt.py" "$results" "$dest" "$rc"
 echo "Private run exit=$rc, receipt=$dest"
-python3 "$repo/scripts/sm100/glm53_publish.py" "$dest"
+if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+  python3 "$repo/scripts/sm100/glm53_publish.py" "$dest" > "$job/publish-url.tmp"
+  mv "$job/publish-url.tmp" "$job/published-sha"
+  cat "$job/published-sha"
+else
+  python3 "$repo/scripts/sm100/glm53_publish.py" "$dest"
+fi
 exit "$rc"

@@ -12,7 +12,14 @@ import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
 LAYERS = (8, 20, 32)
-BS = 256
+SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
+if SOURCE not in (32, 64, 128):
+    raise ValueError("expected 32, 64 or 128 requests per source rank")
+BS = 8 * SOURCE
+# Pinned upstream EP8 selector with GLM top-8, 256 logical experts or 264 RR slots.
+BLOCK_M = {32: 16, 64: 32, 128: 64}[SOURCE]
+SLOT_PRICE = (249, 89)
+NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
 
 
@@ -76,6 +83,10 @@ def prepare(root, model):
         "研究现状",
         "长期影响",
     ]
+    if SOURCE >= 64:
+        topics.extend("水文 航空 航运 建筑 通信 地图 海洋 农业 冶金 材料 化工 天文 大气 生物 医学 公路".split())
+    if SOURCE == 128:
+        topics.extend("铁路 港口 食品 陶瓷 考古 力学 光学 声学 热学 矿业 电子 纺织 造纸 印刷 环境 测绘 冰川 湖泊 沼泽 草原 沙漠 湿地 岛屿 潮汐 风能 水能 农机 气候 建材 船舶 档案 文学".split())
     prompts = [
         tok.encode(f"请结合具体实例，解释{topic}研究中的{task}，并说明你的推理过程。")
         for topic in topics
@@ -125,8 +136,8 @@ def validate_refit_setup(arm, setup, native_setup):
         raise ValueError(f"{arm}: expected eight current and eight reference ranks")
     for rank, (worker, reference) in enumerate(zip(setup, native_setup)):
         expected = dict(rank=rank, gpu=reference["gpu"], slots=slots,
-                        block_m=16, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
-                        eco_unit=[16, *NEW, 1, 6, 0] if eco else None)
+                        block_m=BLOCK_M, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
+                        eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
         for field, want in expected.items():
             actual = worker[field]
             if field == "roles":
@@ -167,6 +178,8 @@ def arm_run(root, arm):
     from vllm.v1.engine.core_client import InprocClient
 
     prompts = json.loads((root / "prompts.json").read_text())
+    if len(prompts) != BS or len(set(map(tuple, prompts))) != BS:
+        raise ValueError("incorrect number of independent prompts")
     folder = root / arm
     (folder / "perfetto").mkdir(parents=True)
     llm = LLM(
@@ -183,7 +196,10 @@ def arm_run(root, arm):
         max_num_seqs=BS,
         max_num_batched_tokens=2048,
         max_model_len=2464,
-        kv_cache_memory_bytes=48 << 30,
+        kv_cache_memory_bytes=(48 * (SOURCE // 32)) << 30,
+        # Native vLLM MXFP4 weights serve prefill. Measured dispatch/GEMM uses the separate GC bank.
+        cpu_offload_gb=64 if SOURCE == 128 else 0,
+        cpu_offload_params={"w13_weight", "w2_weight"} if SOURCE == 128 else set(),
         seed=0,
         dtype="bfloat16",
         async_scheduling=False,
@@ -218,14 +234,21 @@ def arm_run(root, arm):
     if os.getenv("GLM_REFIT4") == "1":
         from glm53_price import PUBLIC
         (folder / "setup.json").write_text(json.dumps(result, indent=2) + "\n")
-        old = json.loads((PUBLIC / "receipt.json").read_text())
-        # Match the assigned UUID/order and official prompt cohort before timing.
-        reference = Path(os.environ["GLM_PRICE_REFERENCE"])
-        if (reference / "revision").read_text().strip() != old["revision"]:
-            raise ValueError("wrong previous cohort")
-        native = json.loads((reference / "vanilla/result.json").read_text())
-        if result["prompt_sha256"] != native["prompt_sha256"]:
-            raise ValueError("prompt cohort changed")
+        if os.getenv("GLM_GRID_SOURCE"):
+            assigned = json.loads((NATIVE32 / "vanilla/result.json").read_text())
+            if SOURCE == 32 or arm != "vanilla":
+                reference = (NATIVE32 if SOURCE == 32 else root) / "vanilla/result.json"
+                if result["prompt_sha256"] != json.loads(reference.read_text())["prompt_sha256"]:
+                    raise ValueError("prompt cohort differs from this batch's native arm")
+            native = assigned
+        else:
+            old = json.loads((PUBLIC / "receipt.json").read_text())
+            reference = Path(os.environ["GLM_PRICE_REFERENCE"])
+            if (reference / "revision").read_text().strip() != old["revision"]:
+                raise ValueError("wrong previous cohort")
+            native = json.loads((reference / "vanilla/result.json").read_text())
+            if result["prompt_sha256"] != native["prompt_sha256"]:
+                raise ValueError("prompt cohort changed")
         validate_refit_setup(arm, result["setup"], native["setup"])
     tokens = {f"req{i}": [] for i in range(BS)}
     params = SamplingParams(
@@ -284,8 +307,8 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         for phase in ("stats", "measure"):
             if os.getenv("GLM_REFIT4") == "1":
                 owners = [v["source_requests"] for v in data[phase]]
-                if (len(owners) != 8 or any(len(s) != 32 for s in owners)
-                        or sorted(i for s in owners for i in s) != list(range(256))
+                if (len(owners) != 8 or any(len(s) != SOURCE for s in owners)
+                        or sorted(i for s in owners for i in s) != list(range(BS))
                         or owners != [v["source_requests"] for v in native["stats"]]
                         or any(v["source_steps"] != 1000 for v in data[phase])):
                     raise ValueError(f"{arm}: source assignment differs in {phase}")
@@ -343,9 +366,17 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "m_ir": (m.max(-1) / m.mean(-1)).mean(),
         }
         if os.getenv("GLM_REFIT4") == "1":
-            row.update(bs=32, streams_per_source_rank=32, global_streams=BS, shared_first=True)
+            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=True)
+        if os.getenv("GLM_GRID_SOURCE"):
+            validate_refit_setup(arm, data["setup"], native["setup"])
+            row.update(native_reused=arm == "vanilla" and SOURCE == 32,
+                       kv_gib_per_rank=48 * (SOURCE // 32), stock_offload_gib=64 if SOURCE == 128 else 0)
         if arm.startswith("eco"):
             score = clocks[:, :, :, 19]
+            if os.getenv("GLM_GRID_SOURCE"):
+                wb, wa = SLOT_PRICE
+                np.testing.assert_array_equal(score, t + wb * m + wa * a)
+                row.update(wb=wb, wa=wa, slack=bm + wb + wa)
             routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
             accepted, offered = (clocks[:, :, :, k] for k in (17, 18))
             if (
@@ -367,6 +398,13 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 offered=int(offered[:, :, 0].sum()),
                 zero_accept_calls=int((accepted[:, :, 0] == 0).sum()),
             )
+            if os.getenv("GLM_GRID_SOURCE"):
+                predicted = score == score.max(-1, keepdims=True)
+                tied_weight = predicted / predicted.sum(-1, keepdims=True)
+                second = np.partition(routed, -2, axis=-1)[..., -2, None]
+                gap = routed.max(-1, keepdims=True) - routed
+                row["routed_top2_pct"] = 100 * (tied_weight * (routed >= second)).sum(-1).mean()
+                row["routed_slowest_gap_us"] = (tied_weight * gap).sum(-1).mean() / 1000
             row["accept_pct"] = 100 * row["accepted"] / row["offered"] if row["offered"] else None
         summaries.append(row)
     for row in summaries:
@@ -376,6 +414,10 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 if row["full_native_match"] and ref["full_native_match"]
                 else None
             )
+    if os.getenv("GLM_GRID_SOURCE") and all(row["full_native_match"] for row in summaries):
+        by_arm = {row["arm"]: row for row in summaries}
+        if "eco12" in by_arm and "eco8" in by_arm:
+            by_arm["eco12"]["vs_eco8_pct"] = 100 * (by_arm["eco12"]["moe_us"] / by_arm["eco8"]["moe_us"] - 1)
     with (root / filename).open("w") as f:
         writer = csv.DictWriter(f, list(dict.fromkeys(k for row in summaries for k in row)))
         writer.writeheader()

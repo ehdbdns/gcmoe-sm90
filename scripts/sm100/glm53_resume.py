@@ -47,17 +47,19 @@ def link_measurements(source, root, receipt, arm):
     return linked
 
 
-def stage(source, root):
+def stage(source, root, grid=False):
     source, root = source.resolve(strict=True), root.resolve(strict=True)
     check_separate(source, root)
-    receipt = json.loads((ARCHIVE / "receipt.json").read_text())
+    from glm53_matrix import NATIVE32
+    published = NATIVE32 if grid else ARCHIVE
+    receipt = json.loads((published / "receipt.json").read_text())
     revision = (source / "revision").read_text().strip()
-    if revision != receipt["revision"] or receipt["complete_arms"] != ["vanilla"]:
+    if revision != receipt["revision"] or receipt["complete_arms"] != (["vanilla", "rr", "eco"] if grid else ["vanilla"]):
         raise ValueError("wrong baseline revision or receipt")
     primary = json.loads((source / "vanilla/result.json").read_text())
     if primary["arm"] != "vanilla" or file_hash(source / "prompts.json") != primary["prompt_sha256"]:
         raise ValueError("baseline prompt/arm mismatch")
-    if file_hash(source / "placement.npy") != PLACEMENT_SHA:
+    if not grid and file_hash(source / "placement.npy") != PLACEMENT_SHA:
         raise ValueError("placement differs from the original eight-extra-slot cohort")
     verified = link_measurements(source, root, receipt, "vanilla")
     tokens = json.loads((source / "tokens.json").read_text())["tokens"]
@@ -92,11 +94,12 @@ def stage(source, root):
                 np.testing.assert_array_equal(data["native"], expected)
     for name in refs:
         (root / name).symlink_to((source / name).resolve(strict=True))
-    for name in ("placement.npy", "arch-proof.json", "deepgemm-proof.json"):
+    for name in (("arch-proof.json", "deepgemm-proof.json") if grid else ("placement.npy", "arch-proof.json", "deepgemm-proof.json")):
         shutil.copyfile(source / name, root / name)
     (root / "resume.json").write_text(json.dumps(dict(
         vanilla_source=str(source), vanilla_revision=revision, consumer_revision=(root / "revision").read_text().strip(),
-        source_receipt="a766f3a", vanilla_files_verified=verified, original_placement_sha256=PLACEMENT_SHA,
+        source_receipt="b3a4a7d" if grid else "a766f3a", vanilla_files_verified=verified,
+        original_placement_sha256=None if grid else PLACEMENT_SHA,
         original_gpus_in_rank_order=[s["gpu"] for s in primary["setup"]]), indent=2) + "\n")
     print(f"Verified {verified} vanilla files, 16 KV manifests and original feedback.")
 
@@ -133,5 +136,9 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("root", type=Path)
     p.add_argument("--eco-only", action="store_true")
+    p.add_argument("--grid-native32", action="store_true")
     args = p.parse_args()
-    (stage_eco_only if args.eco_only else stage)(args.source, args.root)
+    if args.eco_only:
+        stage_eco_only(args.source, args.root)
+    else:
+        stage(args.source, args.root, grid=args.grid_native32)

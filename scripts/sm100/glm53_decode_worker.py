@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
+from glm53_matrix import SOURCE, BS
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -74,11 +75,11 @@ class Decode:
         p = self.slots * 8
         if dist.get_world_size(self.group) != 8 or torch.cuda.get_device_capability()[0] != 10:
             raise ValueError("expected eight Blackwell ranks")
-        self.buf = get_symm_buffer_for_gc_moe(self.group, p, 32, 8, 6144, 2048, 1, eco=ARM == "eco")
+        self.buf = get_symm_buffer_for_gc_moe(self.group, p, SOURCE, 8, 6144, 2048, 1, eco=ARM == "eco")
         if self.buf.trace_level != 2:
             raise ValueError("formal GLM cohort requires trace 2")
         self.bm = get_block_m_for_gc_moe(
-            8, 256 if ARM == "eco" else p, self.buf.num_max_tokens_per_rank, 32, 8
+            8, 256 if ARM == "eco" else p, self.buf.num_max_tokens_per_rank, SOURCE, 8
         )
         self.reader = GlmWeights(MODEL)
         self.bank, self.maps, self.samples = {}, {}, {}
@@ -112,7 +113,7 @@ class Decode:
         self.pos = torch.zeros(1, device="cuda", dtype=torch.long)
         self.on = torch.zeros_like(self.pos)
         self.tags = torch.full((STEPS + 1, 75), -1, device="cuda", dtype=torch.int32)
-        shape = (STEPS + 1, 75, 32, 8)
+        shape = (STEPS + 1, 75, SOURCE, 8)
         self.ids = torch.empty(shape, device="cuda", dtype=torch.int32)
         self.gates = torch.empty(shape, device="cuda", dtype=torch.float32)
         self.ref_i, self.ref_w = (
@@ -123,8 +124,9 @@ class Decode:
         self.recv = torch.empty((STEPS + 1, 75, self.slots), dtype=torch.int32, device="cuda")
         self.clocks = torch.empty((STEPS + 1, 75, 21), dtype=torch.int64, device="cuda")
         self.quota = torch.empty_like(self.recv) if ARM == "eco" else None
-        self.rows = torch.arange(32, device="cuda")
-        self.shared_rows = self.rows // self.bm * 128 + self.rows.remainder(self.bm).remainder(32) * 4
+        self.rows = torch.arange(SOURCE, device="cuda")
+        tile_rows = self.rows.remainder(self.bm)
+        self.shared_rows = self.rows // self.bm * 128 + tile_rows.remainder(32) * 4 + tile_rows // 32
         self.full_replays = 0
         self.setup_complete = False
 
@@ -160,11 +162,11 @@ class Decode:
             # In vLLM DSA TP8/DP1 the next layer performs a fused TP sum.
             # Each source returns its own rows once; the sum reconstructs the batch.
             local = already_sequence_parallel
-            if self.setup_complete or hidden_states.shape[0] != (32 if local else 256):
+            if self.setup_complete or hidden_states.shape[0] != (SOURCE if local else BS):
                 return original(hidden_states, already_sequence_parallel=local)
             if bool(mlp.is_sequence_parallel) != local:
                 raise ValueError("unexpected DSA sequence-parallel contract")
-            x = hidden_states if local else hidden_states.narrow(0, self.rank * 32, 32)
+            x = hidden_states if local else hidden_states.narrow(0, self.rank * SOURCE, SOURCE)
             logits = mlp.gate(x)
             if isinstance(logits, tuple):
                 logits = logits[0]
@@ -191,18 +193,18 @@ class Decode:
                 inv, ct = self.maps[layer]
                 copy = (self.rows[:, None] * 23333 + self.rank) % ct[ids.long()]
                 ids = inv[ids.long(), copy.long()]
-            blocks = x.view(32, -1, 32)
+            blocks = x.view(SOURCE, -1, 32)
             raw = blocks.abs().float().amax(-1).clamp_min(1e-4) / 448.0
             bits = raw.view(torch.int32)
             exp = ((bits >> 23) + (bits.bitwise_and(0x7FFFFF) != 0)).clamp(1, 254)
             sf = (exp << 23).view(torch.float32)
             quant = (blocks * sf.reciprocal().unsqueeze(-1)).to(torch.float8_e4m3fn).reshape_as(x)
             packed = exp.to(torch.uint8).contiguous().view(torch.int32)
-            buf.x[:32].copy_(quant)
-            buf.x_sf[:32].copy_(packed)
+            buf.x[:SOURCE].copy_(quant)
+            buf.x_sf[:SOURCE].copy_(packed)
             buf.shared_l1_acts_sf.index_copy_(0, self.shared_rows, packed)
-            buf.topk_idx[:32].copy_(ids)
-            buf.topk_weights[:32].copy_(w)
+            buf.topk_idx[:SOURCE].copy_(ids)
+            buf.topk_weights[:SOURCE].copy_(w)
             routed, shared = self.bank[layer]
             opts = {}
             if ARM == "eco":
@@ -235,7 +237,7 @@ class Decode:
             if local:
                 return y
             out = torch.zeros_like(hidden_states)
-            out.narrow(0, self.rank * 32, 32).copy_(y)
+            out.narrow(0, self.rank * SOURCE, SOURCE).copy_(y)
             return out
 
         return invoke
@@ -280,6 +282,10 @@ class GlmWorker:
             )
         s.setup_complete = True
         self.reference = install_tokens(self.model_runner, ROOT, capacity=2400)
+        stock_uva = sum(p.numel() * p.element_size() for p in self.model_runner.model.parameters()
+                        if getattr(p, "_vllm_is_uva_offloaded", False))
+        if SOURCE == 128 and not stock_uva:
+            raise ValueError("large GLM cohort requires the stock prefill weights in vLLM UVA")
         self.phase = None
         mgr = self.model_runner.cudagraph_manager
         original = mgr.run_fullgraph
@@ -308,6 +314,7 @@ class GlmWorker:
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,
             "gc_load_seconds": s.gc_load_seconds,
+            "stock_uva_bytes": stock_uva,
             "eco_unit": eco_unit_config(8, s.bm, (s.slots - 32) * 8) if ARM == "eco" else None,
         }
 
@@ -328,7 +335,7 @@ class GlmWorker:
             for state in s.maps.values():
                 state[3].zero_()
         if os.getenv("GLM_REFIT4") == "1":
-            self.reference.source_batch = 32
+            self.reference.source_batch = SOURCE
             self.reference.source_rank = s.rank
             self.reference.source_steps = 0
             self.reference.audit_source = True
@@ -421,7 +428,7 @@ class GlmWorker:
         ownership = {}
         if os.getenv("GLM_REFIT4") == "1":
             self.reference.audit_source = False
-            if self.reference.source_steps != STEPS or len(self.reference.source_members or ()) != 32:
+            if self.reference.source_steps != STEPS or len(self.reference.source_members or ()) != SOURCE:
                 raise ValueError("incomplete independent source requests")
             ownership.update(source_requests=list(self.reference.source_members), source_steps=self.reference.source_steps)
         return {

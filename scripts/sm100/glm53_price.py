@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -86,7 +87,9 @@ def full(root, output, historical):
     output.mkdir(parents=True, exist_ok=False)
     scores = {}
     past = []
-    from glm53_matrix import SLOT_BUDGETS
+    from glm53_matrix import BLOCK_M, BS, SLOT_BUDGETS, SLOT_PRICE
+    grid = not historical and "GLM_GRID_SOURCE" in os.environ
+    bm = BLOCK_M if grid else 16
     slot_budgets = not historical and (root / "scheduled-arms.json").is_file()
     for arm in (SLOT_BUDGETS if slot_budgets else ARMS):
         result = json.loads((root / arm / "result.json").read_text())
@@ -94,12 +97,12 @@ def full(root, output, historical):
         if slot_budgets:
             expected_slots = 32 + SLOT_BUDGETS[arm]
         setup = sorted(result["setup"], key=lambda r: r["rank"])
-        if len(setup) != 8 or any(s["slots"] != expected_slots or s["block_m"] != 16 for s in setup):
+        if len(setup) != 8 or any(s["slots"] != expected_slots or s["block_m"] != bm for s in setup):
             raise ValueError(f"invalid {arm} geometry")
         if any(s["full_replays"] != 1000 for s in result["measure"]):
             raise ValueError("incomplete measured window")
-        weights = OLD if historical else NEW
-        if arm.startswith("eco") and any(s["eco_unit"] != [16, *weights, 1, 6, 0] for s in setup):
+        weights = OLD if historical else (SLOT_PRICE if grid else NEW)
+        if arm.startswith("eco") and any(s["eco_unit"] != [bm, *weights, 1, 6, 0] for s in setup):
             raise ValueError("installed historical/experimental ECO price differs")
         ranks, clock_rows = [], []
         for rank in range(8):
@@ -112,12 +115,12 @@ def full(root, output, historical):
                 q, c = data["counts"].astype(np.int32), data["clocks"]
                 if q.shape != (1000, 75, expected_slots) or c.shape != (1000, 75, 21) or (q < 0).any():
                     raise ValueError("incomplete rank measurements")
-                ranks.append(np.stack((q.sum(-1), ((q + 15) // 16).sum(-1), (q > 0).sum(-1)), axis=-1))
+                ranks.append(np.stack((q.sum(-1), ((q + bm - 1) // bm).sum(-1), (q > 0).sum(-1)), axis=-1))
                 clock_rows.append(c)
         x = np.stack(ranks, axis=2)
         c = np.stack(clock_rows, axis=2)
         duration = np.where(x[..., 0] > 0, c[..., 7] - c[..., 4], 0)
-        if np.any(x[..., 0].sum(-1) != 2048) or np.any(duration[x[..., 0] > 0] <= 0):
+        if np.any(x[..., 0].sum(-1) != (BS * 8 if grid else 2048)) or np.any(duration[x[..., 0] > 0] <= 0):
             raise ValueError("invalid rank work or routed span")
         if arm.startswith("eco"):
             np.testing.assert_array_equal(c[..., 19], x @ [1, *weights])
@@ -125,8 +128,10 @@ def full(root, output, historical):
         np.savez_compressed(output / f"{arm}.npz", tokens=x[..., 0].astype(np.uint16),
                             m_blocks=x[..., 1].astype(np.uint16), active=x[..., 2].astype(np.uint16),
                             routed_ns=duration)
-        scores[arm] = dict(old_mae_pp=mae(x, duration, OLD), candidate_mae_pp=mae(x, duration, NEW),
+        scores[arm] = dict(old_mae_pp=mae(x, duration, OLD), candidate_mae_pp=mae(x, duration, SLOT_PRICE if grid else NEW),
                            calls=75000, **phase_summary(c, arm.startswith("eco")))
+        if grid:
+            scores[arm].update(candidate_weights=list(SLOT_PRICE), bm=bm, global_streams=BS)
         if historical:
             past.append((x, duration))
     if historical:

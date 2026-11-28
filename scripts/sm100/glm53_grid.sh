@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run three isolated EP8 cohorts. Restarting this wrapper never repeats an archived GPU run.
+set -euo pipefail
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+grid=$(realpath -e "${1:?pass the persistent grid directory}")
+native32=${2:-/data0/home/admin/workspace/glm53-work/formal.aR8JB7wm/results}
+export GLM_GRID_ROOT="$grid"
+exec 7>"$grid/grid.lock"
+flock -n 7 || { echo "This grid is already being executed."; exit 75; }
+status=0
+for b in 32 64 128; do
+  index="$grid/job-$b"
+  if [[ ! -s $index ]]; then
+    job=$(mktemp -d "$(dirname "$grid")/formal.b$b-XXXXXXXX")
+    echo "$job" > "$index"
+  fi
+  job=$(cat "$index")
+  dest="$job/receipt/$(basename "$job")"
+  if [[ -s $job/published-sha ]]; then
+    echo "Skipping published $job ($(cat "$job/published-sha"))"
+  elif [[ -s $dest/receipt.json ]]; then
+    # The private measurement has already finished; only retry delivery.
+    if ! python3 "$repo/scripts/sm100/glm53_publish.py" "$dest" > "$job/publish-url.tmp"; then
+      status=1
+      continue
+    fi
+    mv "$job/publish-url.tmp" "$job/published-sha"
+  elif [[ -e $job/results ]]; then
+    echo "Incomplete previous process at $job. Preserve its logs and completed arms for recovery." >&2
+    status=1
+    continue
+  else
+    bash "$repo/scripts/sm100/glm53_execute.sh" "$job" --source-grid "$b" "$native32" || status=1
+  fi
+  if [[ ! -s $dest/receipt.json ]] || ! python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["exit_code"])' "$dest/receipt.json"; then
+    status=1
+  fi
+done
+exit "$status"
