@@ -1,0 +1,100 @@
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/engine/core.py", line 151, in __init__
+    kv_cache_config = self._initialize_kv_caches(vllm_config)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/tracing/otel.py", line 175, in sync_wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/engine/core.py", line 355, in _initialize_kv_caches
+    self.model_executor.initialize_from_config(kv_cache_configs)
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/abstract.py", line 124, in initialize_from_config
+    self.collective_rpc("initialize_from_config", args=(kv_cache_configs,))
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 450, in collective_rpc
+    return future if non_block else future.result()
+                                    ^^^^^^^^^^^^^^^
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 99, in result
+    return super().result()
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib64/python3.12/concurrent/futures/_base.py", line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib64/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 103, in _wait_for_response
+    response = self.aggregate(self.get_response())
+                              ^^^^^^^^^^^^^^^^^^^
+  File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 439, in get_response
+    raise RuntimeError(
+RuntimeError: Worker failed with error 'CUDA out of memory. Tried to allocate 192.00 GiB. GPU 0 has a total capacity of 267.69 GiB of which 187.49 GiB is free. Including non-PyTorch memory, this process has 80.07 GiB memory in use. Of the allocated memory 75.36 GiB is allocated by PyTorch, and 283.04 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  [URL] please check the stack trace above for the root cause
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] WorkerProc hit an exception.
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] Traceback (most recent call last):
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 1050, in _execute_worker_rpc
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     output = func(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/worker_base.py", line 337, in initialize_from_config
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/tracing/otel.py", line 175, in sync_wrapper
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     return func(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu_worker.py", line 815, in initialize_from_config
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     self.model_runner.initialize_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/model_runner.py", line 750, in initialize_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     kv_caches_dict = init_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]                      ^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm-grid-HarIa0gN/repo/integration/stream_checkpoint.py", line 41, in named
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     caches = original(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/attn_utils.py", line 390, in init_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     kv_caches = allocate_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]                 ^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/utils.py", line 427, in allocate_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     buf = torch.zeros(buf_size, dtype=torch.int8, device=device)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 192.00 GiB. GPU 2 has a total capacity of 267.69 GiB of which 187.49 GiB is free. Including non-PyTorch memory, this process has 80.07 GiB memory in use. Of the allocated memory 75.36 GiB is allocated by PyTorch, and 283.04 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  [URL]
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] Traceback (most recent call last):
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 1050, in _execute_worker_rpc
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     output = func(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/worker_base.py", line 337, in initialize_from_config
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/tracing/otel.py", line 175, in sync_wrapper
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     return func(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu_worker.py", line 815, in initialize_from_config
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     self.model_runner.initialize_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/model_runner.py", line 750, in initialize_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     kv_caches_dict = init_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]                      ^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm-grid-HarIa0gN/repo/integration/stream_checkpoint.py", line 41, in named
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     caches = original(*args, **kwargs)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/attn_utils.py", line 390, in init_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     kv_caches = allocate_kv_cache(
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]                 ^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/utils.py", line 427, in allocate_kv_cache
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]     buf = torch.zeros(buf_size, dtype=torch.int8, device=device)
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058]           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 192.00 GiB. GPU 2 has a total capacity of 267.69 GiB of which 187.49 GiB is free. Including non-PyTorch memory, this process has 80.07 GiB memory in use. Of the allocated memory 75.36 GiB is allocated by PyTorch, and 283.04 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  [URL]
+(Worker_TP2_EP2 pid=1862042) ERROR 11-29 05:17:03 [multiproc_executor.py:1058] 
+(Worker_TP0_EP0 pid=1862036) INFO 11-29 05:17:03 [multiproc_executor.py:838] Parent process exited, terminating worker queues
+(MainProcess pid=1848693) INFO 11-29 05:17:03 [multiproc_executor.py:474] [shutdown] Executor: waiting for worker exit count=8
+(MainProcess pid=1848693) WARNING 11-29 05:17:08 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+(MainProcess pid=1848693) WARNING 11-29 05:17:12 [multiproc_executor.py:496] [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=7
+2026-11-29T05:17:26+08:00 released eco12
+2026-11-29T05:17:27+08:00 operator: eco12 OOM on an idle grant, skipping this arm (exit=1)
+[operator] arms absent, excluded from main.csv: eco8 eco12
+Traceback (most recent call last):
+  File "/data0/home/admin/workspace/glm53-work/glm-grid-HarIa0gN/repo/scripts/sm100/glm53_price.py", line 165, in <module>
+    report = samples(args.root) if args.action == "sample" else full(args.root, args.output, args.action == "historical")
+                                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data0/home/admin/workspace/glm53-work/glm-grid-HarIa0gN/repo/scripts/sm100/glm53_price.py", line 95, in full
+    result = json.loads((root / arm / "result.json").read_text())
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib64/python3.12/pathlib.py", line 1027, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib64/python3.12/pathlib.py", line 1013, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/data0/home/admin/workspace/glm53-work/formal.b128-kE5jED0o/results/eco8/result.json'
