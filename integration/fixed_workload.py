@@ -17,6 +17,8 @@ def auction_pair_baseline():
 
 
 def publishes_boundary():
+    if os.getenv("SM90_ABS_TAIL") == "1":
+        return os.environ["SM90_TAIL_RESTORE_KV"] == "0"
     if os.getenv("SM90_ABS_TRIO") == "1":
         return os.environ["SM90_ABS_ARM"] == "rr"
     # Both auction arms restore these same KV images outside the timed windows,

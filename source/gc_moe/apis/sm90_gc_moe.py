@@ -72,6 +72,7 @@ class ValidatedCall:
     split_shared_m: int = field(default_factory=_split_shared_m)
     split_shared: bool = field(default_factory=_split_shared)
     eco_fine_auction: bool = field(default_factory=_fine_auction)
+    tail_l1_priority: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_TAIL_L1") == "1")
 
 
 def validate_call(y, w1, w2, buffer, stats, recipe, activation, clamp,

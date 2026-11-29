@@ -107,7 +107,14 @@ PY
     [[ $four == 1 && $bs == 512 && $GC_MOE_SOURCE_BATCH == 64 ]] || exit 2
     arms=(eco_m16 eco_m64)
     if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then arms=(rr eco_fine eco_block); fi
-    "$py" scripts/sm90/eco144_pair.py stage "$GC_MOE_FIXED_DIR" "$group"
+    if [[ ${SM90_ABS_TAIL:-0} == 1 ]]; then
+      arms=(eco_fine)
+      "$py" scripts/sm90/bs64_tail.py stage "$group"
+      export SM90_TAIL_RESTORE_KV
+      SM90_TAIL_RESTORE_KV=$(cat "$group/restore-kv.txt")
+    else
+      "$py" scripts/sm90/eco144_pair.py stage "$GC_MOE_FIXED_DIR" "$group"
+    fi
     export SM90_GRID_REFERENCE_REPLAY
     SM90_GRID_REFERENCE_REPLAY=$(cat "$group/reference-mode.txt")
   fi
@@ -164,7 +171,7 @@ PY
     grep -Fxq exit_code=0 "$dst/status.txt"
     test "$(cat "$dst/execution.sha")" = "$sha"
     cp "$GC_MOE_FIXED_DIR/$arm-layout.json" "$dst/installed-layout.json"
-    if [[ $arm == vanilla || $arm == eco_m16 || ( ${SM90_ABS_TRIO:-0} == 1 && $arm == rr ) || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
+    if [[ ${SM90_ABS_TAIL:-0} == 1 || $arm == vanilla || $arm == eco_m16 || ( ${SM90_ABS_TRIO:-0} == 1 && $arm == rr ) || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
       if [[ $arm == eco || $arm == eco_m16 ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
       mkdir "$group/checkpoint"
       mkdir "$group/checkpoint/prefill"
@@ -177,7 +184,9 @@ PY
     elif [[ $arm == rr || ( $wa_pair == 1 && $arm == eco_linear ) ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
   done
   (cd "$GC_MOE_FIXED_DIR" && sha256sum stats-rank*.pt measure-rank*.pt stats-demand.npz tokens.json placement*.json *-layout.json) > "$group/workload.sha256"
-  if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then
+  if [[ ${SM90_ABS_TAIL:-0} == 1 ]]; then
+    "$py" scripts/sm90/bs64_tail.py report "$group"
+  elif [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then
     "$py" scripts/sm90/bs64_absolute.py "$group"
   elif [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
     "$py" scripts/sm90/eco144_pair.py report "$group"

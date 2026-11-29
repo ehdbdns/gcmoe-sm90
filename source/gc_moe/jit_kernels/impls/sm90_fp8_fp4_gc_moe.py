@@ -27,6 +27,7 @@ class _Prepared:
     binaries: tuple[RoleBinary, ...]
     plan_slack: int | None = None
     routed_m: int = 0
+    tail_l1_priority: bool = False
 
 
 _CACHE: dict[tuple, _Prepared] = {}
@@ -255,6 +256,15 @@ def prepared_split_geometry(layout, tokens):
     return {role: (grid, threads) for role, grid, threads in variants.pop()}
 
 
+def prepared_tail_l1_priority(layout, tokens):
+    with COMPILE_LOCK:
+        flags = {prepared.tail_l1_priority for (cfg, cached_layout, *_), prepared in _CACHE.items()
+                 if cfg.tokens == tokens and cached_layout == layout and prepared.plan_slack is not None}
+    if len(flags) != 1:
+        raise ValueError(f'expected one prepared ECO routed scheduler, got {flags}')
+    return flags.pop()
+
+
 def prepared_routed_m(layout, tokens):
     with COMPILE_LOCK:
         heights = {variant.routed_m for (cfg, cached_layout, *_), variant in _CACHE.items()
@@ -300,7 +310,8 @@ def prepare_role_binaries(config, y, w1, w2, buffer, stats=None, context=None,
                 specs = _role_specs(config, buffer.layout, schedule, stats is not None)
                 binaries = _get_or_compile_binaries(_binary_key(identity, specs), identity, specs)
                 slack = next((kernel.eco_slack for kernel, launch in specs if launch[0] == 5), None)
-                prepared = _Prepared(binaries, slack, schedule.tile_m)
+                priority = next(k.tail_l1_priority for k, launch in specs if launch[0] == 2)
+                prepared = _Prepared(binaries, slack, schedule.tile_m, priority)
                 _CACHE[key] = prepared
     addresses = [buffer.buffer.data_ptr(), buffer.peer_table.data_ptr(), y.data_ptr(),
                  *(t.data_ptr() for t in (*w1, *w2)), 0 if stats is None else stats.data_ptr(),

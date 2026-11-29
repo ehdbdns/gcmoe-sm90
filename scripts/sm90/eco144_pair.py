@@ -22,10 +22,16 @@ def stage(bank, group):
     # Verify each freshly computed DeepInfer map against the same archived policy.
     shutil.copyfile(HISTORY / "placement-eco8.json", bank / "placement.json")
     source = Path((HISTORY / "state-path.txt").read_text().strip()) / "replay"
+    replay = link_route_bank(source, bank, HISTORY / "workload.sha256")
+    (group / "reference-mode.txt").write_text(f"{int(replay)}\n")
+    print(f"Using archived source bank at {source}" if replay else "The first arm will publish the common source bank")
+
+
+def link_route_bank(source, bank, manifest_path):
     files = ["tokens.json", *(f"{phase}-rank{r}.pt" for phase in ("stats", "measure") for r in range(8))]
     replay = all((source / name).is_file() for name in files)
     if replay:
-        manifest = dict(line.split()[::-1] for line in (HISTORY / "workload.sha256").read_text().splitlines())
+        manifest = dict(line.split()[::-1] for line in manifest_path.read_text().splitlines())
         for name in files:
             digest = hashlib.sha256()
             with (source / name).open("rb") as f:
@@ -34,8 +40,7 @@ def stage(bank, group):
             require(digest.hexdigest() == manifest[name], f"historical bank checksum: {name}")
         for name in files:
             (bank / name).symlink_to(source / name)
-    (group / "reference-mode.txt").write_text(f"{int(replay)}\n")
-    print(f"Using archived source bank at {source}" if replay else "The first arm will publish the common source bank")
+    return replay
 
 
 def phase_times(folder, graph):

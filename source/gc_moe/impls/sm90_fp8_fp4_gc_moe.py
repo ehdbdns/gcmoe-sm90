@@ -115,6 +115,7 @@ class SM90GCMoERoleKernel:
         # [ECO-SM90] role 5 is the plan CTA. `eco_logical_experts > 0` turns
         # ECO on; the plan role only exists when it is on.
         self.eco = int(getattr(config, 'eco_logical_experts', 0)) > 0
+        self.tail_l1_priority = self.eco and self.stream_blocks and role in (2, 6) and config.tail_l1_priority
         self.source_inbox = self.eco and layout.source_inbox
         self.release_trace = layout.release_trace
         self.single_push = self.eco and layout.single_push
@@ -3905,7 +3906,7 @@ class SM90GCMoERoleKernel:
 
     @cute.jit
     def _claim_stream_command(self, base: Uint64, command: cute.Tensor,
-                               epoch: Uint32, task_iter: Uint32):
+                               epoch: Uint32, task_iter: Uint32, l1_exhausted: Boolean):
         tid, _, _ = cute.arch.thread_idx()
         if tid < 32:
             lane = Uint32(tid)
@@ -3921,14 +3922,23 @@ class SM90GCMoERoleKernel:
             logged_empty = False
             while phase == Uint32(0) and drained == Uint32(0):
                 count = Uint32(0)
+                closed_epoch = Uint32(0)
                 if lane == 0:
                     # Acquire closure before taking the final batch count.
-                    closed = ld_acquire_gpu_u32(head + 9) == epoch
+                    closed_epoch = ld_acquire_gpu_u32(head + 9)
+                    closed = closed_epoch == epoch
                     count = ld_acquire_gpu_u32(head + 7)
                     if closed and ld_acquire_gpu_u32(head + 10) == count:
                         drained = Uint32(1)
                 count = cute.arch.shuffle_sync(count, 0)
                 drained = cute.arch.shuffle_sync(drained, 0)
+                # Once dispatch closes, all batches are published. Claim their
+                # outstanding L1 tiles before spending another wave on ready L2.
+                # This changes ticket priority only: L2 still runs as soon as
+                # the L1 tickets have owners, while their MMAs are in flight.
+                l1_only = False
+                if cutlass.const_expr(self.tail_l1_priority):
+                    l1_only = cute.arch.shuffle_sync(closed_epoch, 0) == epoch and not l1_exhausted
                 first = (cta + task_iter) % cute.math.max(count, Uint32(1))
                 scanned = Uint32(0)
                 saw_work = False
@@ -3942,9 +3952,10 @@ class SM90GCMoERoleKernel:
                         if ld_acquire_gpu_u32(l1_ready + candidate) == epoch:
                             if ld_acquire_gpu_u32(l1_next + candidate) < n1:
                                 kind = Uint32(1)
-                            elif ld_acquire_gpu_u32(l2_ready + candidate) == epoch:
-                                if ld_acquire_gpu_u32(l2_next + candidate) < n2:
-                                    kind = Uint32(2)
+                            elif not l1_only:
+                                if ld_acquire_gpu_u32(l2_ready + candidate) == epoch:
+                                    if ld_acquire_gpu_u32(l2_next + candidate) < n2:
+                                        kind = Uint32(2)
                     mask = Uint32(cute.arch.vote_ballot_sync(kind != Uint32(0)))
                     if mask != Uint32(0):
                         saw_work = True
@@ -3966,6 +3977,13 @@ class SM90GCMoERoleKernel:
                         # candidates from this ballot before scanning again.
                         mask = mask & (mask - Uint32(1))
                     scanned += Uint32(32)
+                    if cutlass.const_expr(self.tail_l1_priority):
+                        if l1_only and scanned >= count and phase == Uint32(0):
+                            # No new L1 batch can appear after closure. Each
+                            # producer pays for this final empty pass only once.
+                            l1_exhausted = True
+                            l1_only = False
+                            scanned = Uint32(0)
                 if cutlass.const_expr(self.fine_trace):
                     if lane == 0 and not logged_empty and not saw_work and drained == Uint32(0):
                         self._fine_emit(base, epoch, 16, cta, count, Uint32(0), Uint32(0))
@@ -3988,6 +4006,8 @@ class SM90GCMoERoleKernel:
                         atom_acq_rel_add_u32(head + 10, Uint32(1))
                     if cutlass.const_expr(self.fine_trace):
                         self._fine_emit(base, epoch, 17, cta, phase, batch, ntile)
+
+        return l1_exhausted
 
     @cute.jit
     def _release_stream_l2(self, base: Uint64, epoch: Uint32, batch: Uint32,
@@ -4245,10 +4265,11 @@ class SM90GCMoERoleKernel:
             cute.recast_ptr(slab + self.command_offset, dtype=Uint32),
             cute.make_layout((command_words,)))
         is_l1, running = True, True
+        l1_exhausted = Boolean(False)
         task_iter, data_iter = Uint32(0), Uint32(0)
         while running:
             if cutlass.const_expr(stream):
-                self._claim_stream_command(base, command, epoch, task_iter)
+                l1_exhausted = self._claim_stream_command(base, command, epoch, task_iter, l1_exhausted)
             else:
                 self._claim_command(base, command, epoch, is_l1, task_iter == Uint32(0), late)
             sync_loader()

@@ -1,5 +1,6 @@
 """Join the H20 BS64/rank RR1 and ECO8 auction trials to their own replay2."""
 import argparse
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -128,7 +129,7 @@ def capture_layers(directory, raw, label, sha, measured_epoch):
         save(dest / f"{stem}.ranks.json", dict(**info, ranks=rank_rows))
 
 
-def report(group):
+def report(group, previous=None, matched=True):
     sha = (group.parent / "measurement.sha").read_text().strip()
     state = Path((group / "state-path.txt").read_text().strip())
     table = []
@@ -136,7 +137,11 @@ def report(group):
         history = z["logical"]
         require(history.shape == (1000, 40, 384) and np.all(history.sum(-1) == 3072), "invalid demand")
         demand = hashlib.sha256(np.ascontiguousarray(history)).hexdigest()
-    for label in ARMS:
+    if previous is not None:
+        with (previous / "main_table.csv").open() as f:
+            baselines = {r["arm"]: float(r["moe_us"]) for r in csv.DictReader(f)}
+        rr_us, eco_fine_us = baselines["rr"], baselines["eco_fine"]
+    for label in (("eco_fine",) if previous is not None else ARMS):
         eco, fine = label != "rr", label == "eco_fine"
         directory = group / label
         run = load(directory / "run.json")
@@ -153,7 +158,11 @@ def report(group):
                     f"{label}: live {phase} geometry differs")
         layout = np.array(load(directory / "installed-layout.json")).reshape(40, 8, 56 if eco else 49)
         plan = np.array(load(group / f"placement-{label}.json")).reshape(layout.shape)
-        if not eco:
+        if previous is not None:
+            np.testing.assert_array_equal(np.sort(layout, axis=-1), np.sort(plan, axis=-1))
+            require(all(a["tail_l1_priority"] is True for phase in ("stats", "measured")
+                        for a in run[phase]["audit"]), "live routed scheduler did not enable tail priority")
+        elif not eco:
             np.testing.assert_array_equal(layout, plan)
             reference = control, warm
             reference_native = native
@@ -170,7 +179,7 @@ def report(group):
         graph_us = graph[FIRST:].max(1).mean()
         if not eco:
             rr_us = graph_us
-        if fine:
+        if fine and previous is None:
             eco_fine_us = graph_us
         accepted = small = error = ""
         if eco:
@@ -189,8 +198,8 @@ def report(group):
             observed = routed[FIRST:] / routed[FIRST:].sum(1, keepdims=True)
             error = 100 * np.abs(shares - observed).mean()
         table.append(dict(arm=label, slots_per_rank=8 if eco else 1, measured_steps=990, moe_us=graph_us,
-                          vs_rr_pct=100*(graph_us/rr_us-1),
-                          vs_eco_fine_pct=100*(graph_us/eco_fine_us-1) if eco else "",
+                          vs_rr_pct=100*(graph_us/rr_us-1) if matched else "",
+                          vs_eco_fine_pct=100*(graph_us/eco_fine_us-1) if eco and matched else "",
                           step_ms=np.mean(run["measured"]["ten_step_ms"][1:]),
                           pre_routed_us=phases[:, 0].mean(), routed_us=phases[:, 1].mean(),
                           post_routed_us=phases[:, 2].mean(), routed_mae_pp=error, auction_accepts=accepted,

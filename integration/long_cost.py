@@ -202,6 +202,9 @@ def register_long_rpc(worker_class, get_buffer, modules):
                         or geometry[2] != (144, 384)):
                     raise ValueError(f"incorrect live ECO144 geometry: {geometry}")
                 audit["role_geometry"] = geometry
+                if os.getenv("SM90_ABS_TAIL") == "1":
+                    from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import prepared_tail_l1_priority
+                    audit["tail_l1_priority"] = prepared_tail_l1_priority(buf.layout, tape.batch)
             audit.update(source_requests=list(ref.source_members), source_steps=ref.source_steps,
                          source_route_shape=list(tape.ids.shape))
         counts = tape.counts.cpu().numpy()
