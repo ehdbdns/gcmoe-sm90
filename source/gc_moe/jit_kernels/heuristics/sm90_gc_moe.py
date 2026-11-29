@@ -70,7 +70,12 @@ def _get_sm90_role_config(config, dispatch_sms: int, compute_sms: int):
     # 13.29 ms/step). Pin workers to 1 when ECO is on: the routed role is
     # persistent and grid-strides over M blocks, so one CTA per SM still covers
     # all the work, it just runs a deeper per-CTA loop.
-    if getattr(config, 'eco_logical_experts', 0) and workers > 1:
+    # Reuse the verified two-resident-CTA geometry for the live M16/M32
+    # decode buckets. M64 needs a whole SM per CTA. Prefill keeps its policy.
+    live_pair = (os.getenv("SM90_LIVE_GRID") == "1" and config.eco_logical_experts
+                 and config.tokens == config.bound == int(os.environ["GC_MOE_SOURCE_BATCH"])
+                 and config.plan_dispatch and tile_m in (16, 32))
+    if getattr(config, 'eco_logical_experts', 0) and workers > 1 and not live_pair:
         workers = 1
     if pipelined:
         stage_bytes = (17408 + tile_m * 132 + 1023) // 1024 * 1024

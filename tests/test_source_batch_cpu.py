@@ -1,4 +1,4 @@
-"""Validate source row ownership, reconstruction and M on the six H20 workloads."""
+"""Validate source row ownership, reconstruction and M on the supported H20 workloads."""
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,7 +10,7 @@ from source_batch import SIZES, routed_m, run_local_moe
 
 
 def test_source_reconstruction():
-    for batch, height in zip(SIZES, (8, 8, 16, 16, 32, 64)):
+    for batch, height in zip(SIZES, (8, 8, 16, 16, 32, 64, 64), strict=True):
         assert routed_m(batch) == height
         ids = torch.arange(batch * 8).view(-1, 1)
         hidden, weights = 3 * ids + 1, ids + 13
@@ -35,4 +35,4 @@ def test_source_reconstruction():
 
 if __name__ == "__main__":
     test_source_reconstruction()
-    print("source rows and reconstruction passed at six batch sizes")
+    print("source rows and reconstruction passed at seven batch sizes")

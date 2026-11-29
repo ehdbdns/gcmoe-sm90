@@ -1050,7 +1050,7 @@ class GCMoEExperts(mk.FusedMoEExpertsModular):
         aligned = requires_layer_aligned_warmup()
         if aligned:
             first = int(buf.header[0].item())
-            layers = buf.fixed_routes.layers
+            layers = buf.layout.n_layers
             if (first - 1) % layers:
                 raise RuntimeError(f"unaligned epoch before child graph warmup: {first}")
         for tokens in sizes:
@@ -1728,7 +1728,11 @@ def rearrange_now() -> bool:
     # one rank -- exactly what a single average cannot avoid.
     per_layer = os.environ.get('GC_MOE_ECOPLB_PER_LAYER', '1') == '1'
     from eplb_logic import placement_window
-    if hasattr(buf, 'placement_history'):
+    live_windows = os.getenv("SM90_LIVE_GRID") == "1"
+    if live_windows:
+        from sm90_live_grid import placement_demand
+        hist = placement_demand(buf, origin, experts)
+    elif hasattr(buf, 'placement_history'):
         hist = placement_window(buf, origin, buf.rank_idx, experts,
                                 first_epoch=getattr(buf, '_stats_first_epoch', None))
     else:
@@ -1739,7 +1743,7 @@ def rearrange_now() -> bool:
     dist.all_reduce(hist, group=dist.group.WORLD)
     fixed_dir = os.environ.get('GC_MOE_FIXED_DIR')
     matrix = bool(os.environ.get('GC_MOE_MATRIX_ARM'))
-    if os.environ.get('GC_MOE_LONG_COST') == '1':
+    if os.environ.get('GC_MOE_LONG_COST') == '1' and not live_windows:
         from pathlib import Path
         from fixed_workload import publishes_checkpoint
         if hist.shape != (buf.fixed_routes.steps, 40, experts) or not torch.all(hist.sum(-1) == buf.fixed_routes.batch * 6 * ranks):
@@ -1795,7 +1799,7 @@ def rearrange_now() -> bool:
         dist.broadcast(inverse, src=0, group=dist.group.WORLD)
         inverse = inverse.expand(len(origin), -1, -1)
     dist.broadcast(new_plan, src=0, group=dist.group.WORLD)
-    if matrix and os.environ['GC_MOE_MATRIX_ARM'] != 'rr':
+    if fixed_dir and matrix and os.environ['GC_MOE_MATRIX_ARM'] != 'rr':
         import json
         if new_plan.tolist() != json.loads(layout_path.read_text()):
             raise ValueError(f'EPLB placement differs from {layout_path.name}')
@@ -2541,7 +2545,10 @@ def _install_worker_rpc() -> None:
 
     Worker._gc_moe_prefix_diagnostic = prefix_diagnostic
 
-    if os.environ.get('GC_MOE_LONG_COST') == '1':
+    if os.getenv("SM90_LIVE_GRID") == "1":
+        from sm90_live_grid import register_live_rpc
+        register_live_rpc(Worker, profile_buffer)
+    elif os.environ.get('GC_MOE_LONG_COST') == '1':
         from long_cost import register_long_rpc
         register_long_rpc(Worker, profile_buffer, _EXPERT_REGISTRY)
 

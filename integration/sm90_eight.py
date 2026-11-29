@@ -113,16 +113,18 @@ def launch_mega(buf, pair, output, tokens, stats):
                            triton.next_power_of_2(counts.numel()), num_warps=1)
 
 
-def count_graph_replays(buf):
+def count_graph_replays(buf, batch=None):
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
+    if batch is None:
+        batch = buf.fixed_routes.batch * (8 if os.getenv("GC_MOE_SOURCE_BATCH") else 1)
     original = CudaGraphManager.run_fullgraph
     buf.full_replays = 0
 
     @wraps(original)
     def counted(manager, desc):
         result = original(manager, desc)
-        if desc.num_tokens == (buf.fixed_routes.batch * 8 if os.getenv("GC_MOE_SOURCE_BATCH") else buf.fixed_routes.batch):
+        if desc.num_tokens == batch:
             buf.full_replays += 1
         return result
 
