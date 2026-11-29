@@ -47,6 +47,27 @@ class TestHeadroom(unittest.TestCase):
         self.assertEqual(got["available_one_move_gain"][0], 0)
         self.assertTrue(got["calls_with_move"].any())
 
+    def test_second_move_clock_encoding(self):
+        q = np.full((3, 8, 56), 32, np.int32)
+        c = np.zeros((3, 8, 6), np.int64)
+        c[..., :4] = [1, 2, 4, 10]
+        ready = np.zeros_like(c)
+        ready[..., :3] = [5, 6, 7]
+        final = costs(q, 64)[3].max(1)
+        # No search, a search below threshold, and a gain exactly at the threshold.
+        ready[..., 3] = np.array([13, (1 << 32) | 13, (8 << 32) | 13])[:, None]
+        ready[..., 5] = (final + [13, 13, 20])[:, None]
+        values, _ = clock_metrics(c, q, 64, ready, 7)
+        np.testing.assert_array_equal(values["second_scanned"], [False, True, True])
+        np.testing.assert_array_equal(values["second_gain"], [0, 0, 7])
+        np.testing.assert_array_equal(values["repair_gain"], [13, 13, 13])
+        with self.assertRaises(ValueError):
+            clock_metrics(c, q, 64, ready)
+        ready[2, :, 3] -= 1 << 32
+        ready[2, :, 5] -= 1
+        with self.assertRaises(ValueError):
+            clock_metrics(c, q, 64, ready, 7)
+
     def test_clocks_use_local_intervals(self):
         c = np.zeros((2, 8, 6), dtype=np.int64)
         c[..., 0] = 1_000_000 + np.arange(8)*100_000

@@ -69,7 +69,7 @@ def placement_headroom(q, layout, m, peak_move):
     return out
 
 
-def clock_metrics(c, q, m, ready):
+def clock_metrics(c, q, m, ready, second_min_gain=0):
     g, first, last, end = (c[..., i] for i in range(4))
     tokens, blocks, active, price = costs(q, m)
     live = tokens > 0
@@ -94,14 +94,21 @@ def clock_metrics(c, q, m, ready):
     by_rank = dict(graph_us=graph, routed_us=routed, finish_from_local_start_us=finish,
                    price=price, tokens=tokens, m_blocks=blocks, active_slots=active)
     if ready is not None:
-        publish, enter, acquired, gain, plan, before = (ready[..., i] for i in range(6))
+        publish, enter, acquired, packed_gain, plan, before = (ready[..., i] for i in range(6))
         if (np.any(publish < g) or np.any(publish > end) or np.any(enter < g)
-                or np.any(acquired < enter) or np.any(acquired > end) or np.any(gain < 0)
-                or np.any(plan < 0) or not (gain == gain[:, :1]).all()):
+                or np.any(acquired < enter) or np.any(acquired > end) or np.any(packed_gain < 0)
+                or np.any(plan < 0) or not (packed_gain == packed_gain[:, :1]).all()):
             raise ValueError("invalid CTA0 ready diagnostics")
+        gain = packed_gain & 0xffffffff
+        second_tag = packed_gain.astype(np.int64) >> 32
+        second_gain = np.maximum(0, second_tag - 1)
+        scanned = second_tag > 0
+        if (np.any(scanned & (gain == 0)) or (not second_min_gain and np.any(scanned))
+                or np.any((second_gain > 0) & (second_gain < second_min_gain))):
+            raise ValueError("invalid second-move trace or gain below threshold")
         warm = before[:, 0] > 0
         if (not (before == before[:, :1]).all() or np.any(gain[~warm])
-                or not np.array_equal(before[warm, 0]-gain[warm, 0], price_peak[warm])):
+                or not np.array_equal(before[warm, 0]-gain[warm, 0]-second_gain[warm, 0], price_peak[warm])):
             raise ValueError("measured peak price differs from the selected move")
         wait = (acquired-enter)/1000
         by_rank.update(ready_publish_from_local_start_us=(publish-g)/1000,
@@ -111,6 +118,9 @@ def clock_metrics(c, q, m, ready):
                       graph_slow_after_ready_us=(end-acquired)[idx, slow]/1000,
                       repair_gain=gain[:, 0], repair_moved=(gain[:, 0] > 0),
                       repair_evaluated=warm, plan_peak_us=plan.max(1)/1000)
+        if second_min_gain:
+            metric.update(second_scanned=scanned[:, 0], second_moved=second_gain[:, 0] > 0,
+                          second_gain=second_gain[:, 0])
     return metric, by_rank
 
 
@@ -124,7 +134,10 @@ def arm_data(folder, bs, variant, study):
     setup = run["setup"]
     if run["arm"] != arm or run["bs_per_rank"] != bs or len(setup) != 8:
         raise ValueError(f"unexpected run in {folder}")
-    if study and any(not r.get("ready_clocks") or bool(r.get("peak_move")) != (variant == "eco_peak")
+    expect_peak = variant in ("eco_peak", "eco_peak2")
+    second_min_gain = 7 if variant == "eco_peak2" else 0
+    if study and any(not r.get("ready_clocks") or bool(r.get("peak_move")) != expect_peak
+                     or r.get("second_min_gain", 0) != second_min_gain
                      for r in setup):
         raise ValueError(f"incorrect measured switch in {folder}")
     m, width = setup[0]["m"], setup[0]["slots"]
@@ -155,15 +168,20 @@ def arm_data(folder, bs, variant, study):
         q, c = np.stack(counts, axis=1), np.stack(clocks, axis=1)
         if not (q.sum((1, 2)) == bs*8*6).all():
             raise ValueError("incomplete top-6 calls")
-        metric, by_rank = clock_metrics(c, q, m, np.stack(diag, axis=1) if diag else None)
+        metric, by_rank = clock_metrics(c, q, m, np.stack(diag, axis=1) if diag else None, second_min_gain)
         if arm == "eco" and not np.array_equal(by_rank["price"], c[..., 5]):
             raise ValueError("measured plan price disagrees with final quotas")
-        if study and (variant != "eco_peak" and metric["repair_moved"].any()
+        if study and (not expect_peak and metric["repair_moved"].any()
                       or arm == "eco" and np.any(metric["plan_peak_us"] <= 0)):
             raise ValueError("unexpected plan or move telemetry")
         if layout is not None:
             by_layer = [placement_headroom(q[l::40], layout[l], m, arm == "eco") for l in range(40)]
             metric.update({k: np.column_stack([v[k] for v in by_layer]).reshape(-1) for k in by_layer[0]})
+            if second_min_gain:
+                missed = (metric["repair_evaluated"] & ~metric["second_moved"]
+                          & (metric["available_one_move_gain"] >= second_min_gain))
+                if missed.any():
+                    raise ValueError("warm plan skipped a qualifying move on its final quotas")
         for name, values in metric.items():
             columns.setdefault(name, []).append(values.reshape(n, 40))
         for name, values in by_rank.items():
@@ -171,7 +189,7 @@ def arm_data(folder, bs, variant, study):
     if steps != 1000:
         raise ValueError(f"expected 1000 measured steps in {folder}")
     columns = {k: np.concatenate(v) for k, v in columns.items()}
-    if study and bool(columns["repair_evaluated"].any()) != (variant == "eco_peak"):
+    if study and bool(columns["repair_evaluated"].any()) != expect_peak:
         raise ValueError(f"unexpected warm peak evaluation in {folder}")
     ranks = {k: np.concatenate(v) for k, v in rank_columns.items()}
     labels = dict(bs_per_rank=bs, arm=variant)
@@ -238,10 +256,63 @@ def analyze(job, out, study=None):
               f"gap {row['routed_gap_us']:.2f} us")
 
 
+def compare_second(job, out):
+    """Compare one new run with the published single-move control on CPU."""
+    archive = (Path(__file__).resolve().parents[2] / "docs/trace_executor_20261119"
+               / "sm90_ep8_live_headroom_peak_move_results/trial")
+    if (archive / "measurement.sha").read_text().strip() != "0bfd3f6048acd61cf7cee36b42b61227634851d2":
+        raise ValueError("unexpected one-move reference revision")
+    ref_arm = archive / "bs256/eco_peak"
+    measured = job / "bs256/eco_peak2/finished"
+    control = json.loads((ref_arm / "run.json").read_text())
+    candidate = json.loads((measured / "run.json").read_text())
+    for key in ("bs_per_rank", "global_streams", "arm", "prompt_min", "prompt_max"):
+        if candidate[key] != control[key]:
+            raise ValueError(f"candidate differs from one-move control: {key}")
+    controls = sorted(control["setup"], key=lambda r: r["rank"])
+    observed = sorted(candidate["setup"], key=lambda r: r["rank"])
+    for a, b in zip(controls, observed):
+        if any(a[k] != b[k] for k in ("rank", "m", "slots", "price", "geometry", "tail_l1")):
+            raise ValueError("compiled candidate geometry or price differs from one-move control")
+
+    overall, layers, windows, rank_layers = arm_data(measured, 256, "eco_peak2", study=True)
+    out.mkdir(parents=True, exist_ok=True)
+    differences = []
+    for table, key, rows in (("summary", None, [overall]), ("layers", "layer", layers),
+                             ("windows50", "step_start", windows)):
+        with (archive / "analysis" / f"{table}.csv").open() as f:
+            historical = {r[key] if key else "all": r for r in csv.DictReader(f)
+                          if r["arm"] == "eco_peak" and r["bs_per_rank"] == "256"}
+        if set(historical) != {str(r[key]) if key else "all" for r in rows}:
+            raise ValueError(f"incomplete reference {table}")
+        for r in rows:
+            index = str(r[key]) if key else "all"
+            prev = historical[index]
+            old_excess = 100 * (float(prev["routed_peak_us"]) / float(prev["routed_mean_us"]) - 1)
+            excess = 100 * (r["routed_peak_us"] / r["routed_mean_us"] - 1)
+            old_moe = float(prev["moe_us"])
+            differences.append(dict(group=key or "overall", index=index,
+                                    reference_moe_us=old_moe, candidate_moe_us=r["moe_us"],
+                                    delta_moe_us=r["moe_us"]-old_moe, moe_change_pct=100*(r["moe_us"]/old_moe-1),
+                                    reference_routed_excess_pct=old_excess, candidate_routed_excess_pct=excess,
+                                    delta_routed_excess_pp=excess-old_excess,
+                                    delta_plan_us=r["plan_peak_us"]-float(prev["plan_peak_us"]),
+                                    delta_ready_wait_us=r["graph_slow_ready_wait_us"]-float(prev["graph_slow_ready_wait_us"])))
+        save(out / f"{table}.csv", rows)
+    save(out / "rank_layers.csv", rank_layers)
+    save(out / "comparison.csv", differences)
+    print(f"BS256/rank, one new arm vs archived one-move ECO8: {differences[0]}")
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("job", type=Path)
     cli.add_argument("out", type=Path)
-    cli.add_argument("--study", type=int, choices=(128,256))
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--study", type=int, choices=(128,256))
+    mode.add_argument("--second-peak", action="store_true")
     args = cli.parse_args()
-    analyze(args.job, args.out, args.study)
+    if args.second_peak:
+        compare_second(args.job, args.out)
+    else:
+        analyze(args.job, args.out, args.study)

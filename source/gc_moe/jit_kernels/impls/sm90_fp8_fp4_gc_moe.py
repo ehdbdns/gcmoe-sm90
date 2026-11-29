@@ -29,6 +29,7 @@ class _Prepared:
     routed_m: int = 0
     tail_l1_priority: bool = False
     peak_move: bool = False
+    second_min_gain: int = 0
 
 
 _CACHE: dict[tuple, _Prepared] = {}
@@ -266,13 +267,17 @@ def prepared_tail_l1_priority(layout, tokens):
     return flags.pop()
 
 
-def prepared_peak_move(layout, tokens):
+def prepared_peak_policy(layout, tokens):
     with COMPILE_LOCK:
-        flags = {p.peak_move for (cfg, cached_layout, *_), p in _CACHE.items()
+        flags = {(p.peak_move, p.second_min_gain) for (cfg, cached_layout, *_), p in _CACHE.items()
                  if cfg.tokens == tokens and cached_layout == layout and p.plan_slack is not None}
     if len(flags) != 1:
         raise ValueError(f'expected one prepared ECO peak-move policy, got {flags}')
     return flags.pop()
+
+
+def prepared_peak_move(layout, tokens):
+    return prepared_peak_policy(layout, tokens)[0]
 
 
 def prepared_routed_m(layout, tokens):
@@ -321,8 +326,8 @@ def prepare_role_binaries(config, y, w1, w2, buffer, stats=None, context=None,
                 binaries = _get_or_compile_binaries(_binary_key(identity, specs), identity, specs)
                 slack = next((kernel.eco_slack for kernel, launch in specs if launch[0] == 5), None)
                 priority = next(k.tail_l1_priority for k, launch in specs if launch[0] == 2)
-                peak_move = any(k.peak_move for k, launch in specs if launch[0] == 5)
-                prepared = _Prepared(binaries, slack, schedule.tile_m, priority, peak_move)
+                plan_policy = next(((k.peak_move, k.second_min_gain) for k, launch in specs if launch[0] == 5), (False, 0))
+                prepared = _Prepared(binaries, slack, schedule.tile_m, priority, *plan_policy)
                 _CACHE[key] = prepared
     addresses = [buffer.buffer.data_ptr(), buffer.peer_table.data_ptr(), y.data_ptr(),
                  *(t.data_ptr() for t in (*w1, *w2)), 0 if stats is None else stats.data_ptr(),

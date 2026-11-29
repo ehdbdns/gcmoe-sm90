@@ -74,6 +74,7 @@ class ValidatedCall:
     eco_fine_auction: bool = field(default_factory=_fine_auction)
     tail_l1_priority: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_TAIL_L1") == "1")
     eco_peak_move: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_PEAK_MOVE") == "1")
+    eco_second_min_gain: int = field(default_factory=lambda: int(os.getenv("GC_MOE_SM90_PEAK_SECOND_MIN_GAIN", "0")))
 
 
 def validate_call(y, w1, w2, buffer, stats, recipe, activation, clamp,

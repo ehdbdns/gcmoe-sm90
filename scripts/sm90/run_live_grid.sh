@@ -4,12 +4,18 @@ set -eo pipefail
 sizes=(32 64 128 256 512)
 arms=(vanilla rr eco)
 peak_study=0
+second_study=0
 if [[ $# == 3 && $2 == --peak-study && $3 =~ ^(128|256)$ ]]; then
   sizes=("$3")
   arms=(rr eco eco_peak)
   peak_study=1
+elif [[ $# == 2 && $2 == --second-peak ]]; then
+  sizes=(256)
+  arms=(eco_peak2)
+  peak_study=1
+  second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
@@ -17,6 +23,7 @@ exec 8>"$job/live-grid.lock"
 flock -n 8 || { echo 'another launcher is using this job'; exit 2; }
 stamp="live15"
 if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
+if (( second_study )); then stamp="second-peak-256"; fi
 if [[ -f $job/mode ]]; then
   [[ $(cat "$job/mode") == "$stamp" ]] || { echo "job belongs to another experiment" >&2; exit 2; }
 elif (( peak_study )) && [[ -e $job/measurement.sha ]]; then
@@ -87,9 +94,12 @@ for size in "${sizes[@]}"; do
   export GC_MOE_CAPACITY=$MAX_BATCHED GC_MOE_BOUND=$MAX_BATCHED
   for variant in "${arms[@]}"; do
     arm=$variant
-    if [[ $variant == eco_peak ]]; then arm=eco; fi
-    export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_READY_CLOCKS=$peak_study
-    if [[ $variant == eco_peak ]]; then export GC_MOE_SM90_PEAK_MOVE=1; fi
+    export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=0 GC_MOE_SM90_READY_CLOCKS=$peak_study
+    if [[ $variant == eco_peak || $variant == eco_peak2 ]]; then
+      arm=eco
+      export GC_MOE_SM90_PEAK_MOVE=1
+    fi
+    if (( second_study )); then export GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7; fi
     dst="$job/bs$size/$variant"
     mkdir -p "$dst"
     if [[ -s $dst/row.json ]]; then continue; fi
@@ -126,7 +136,9 @@ for size in "${sizes[@]}"; do
     fi
   done
 done
-if (( peak_study )); then
+if (( second_study )); then
+  CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --second-peak
+elif (( peak_study )); then
   for variant in "${arms[@]}"; do test -s "$job/bs${sizes[0]}/$variant/row.json" || exit 1; done
   CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --study "${sizes[0]}"
 else

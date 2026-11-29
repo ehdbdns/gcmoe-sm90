@@ -74,13 +74,14 @@ def register_live_rpc(worker, get_buffer):
 
     def setup(self):
         from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import (
-            prepared_matrix_price, prepared_peak_move, prepared_routed_m, prepared_split_geometry, prepared_tail_l1_priority)
+            prepared_matrix_price, prepared_peak_policy, prepared_routed_m, prepared_split_geometry, prepared_tail_l1_priority)
         buf = get_buffer()
         size = int(os.environ["GC_MOE_SOURCE_BATCH"])
         out = dict(rank=int(buf.rank_idx), slots=buf.physical // 8, m=prepared_routed_m(buf.layout, size),
                    geometry=prepared_split_geometry(buf.layout, size), ready_clocks=buf.layout.ready_clocks)
         if buf.eco:
-            out.update(price=prepared_matrix_price(buf.layout, size), peak_move=prepared_peak_move(buf.layout, size),
+            peak_move, second_min_gain = prepared_peak_policy(buf.layout, size)
+            out.update(price=prepared_matrix_price(buf.layout, size), peak_move=peak_move, second_min_gain=second_min_gain,
                        tail_l1=prepared_tail_l1_priority(buf.layout, size))
         return out
 

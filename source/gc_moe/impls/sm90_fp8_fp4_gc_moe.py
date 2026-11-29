@@ -269,6 +269,9 @@ class SM90GCMoERoleKernel:
                                   or self.eco_tokens_only or self.max_m not in (8, 16, 32, 64)):
             raise ValueError("fine auction requires the linear token + block + active price and a supported routed M")
         self.peak_move = role == 5 and getattr(config, "eco_peak_move", False) and not self.eco_no_auction and not self.eco_null_plan
+        self.second_min_gain = getattr(config, "eco_second_min_gain", 0) if self.peak_move else 0
+        if not 0 <= self.second_min_gain < (1 << 20):
+            raise ValueError("second peak move minimum gain must fit the 20-bit price field")
         self.ready_clocks = layout.ready_clocks
         if self.peak_move and (self.ranks != 8 or self.physical // 8 * self.eco_max_copies > 512
                                or self.fine_auction or self.eco_costfn or self.eco_blocks_only or self.eco_tokens_only
@@ -385,7 +388,8 @@ class SM90GCMoERoleKernel:
         self.eco_rcnt_off = take(R)     # auction: offers per source rank
         self.eco_gcnt_off = take(R)     # auction: offers per receiver / fill cursor
         self.eco_gof_off = take(R + 1)  # auction: per-receiver segment base
-        self.eco_grp_off = take(P)      # auction: offer indices grouped by receiver
+        # After the auction its grouping buffer holds 16 warp winners and the first move decision.
+        self.eco_grp_off = take(max(P, 17) if self.peak_move else P)
         self.eco_acc_off = take(P)      # auction: accepted flag per offer slot
         if self.matrix:
             self.eco_candidates_off = take(1)
@@ -1047,10 +1051,8 @@ class SM90GCMoERoleKernel:
         return self._field(base, 'ready_clocks', Uint64) + (epoch % Uint32(1000 * self.n_layers)) * Uint32(6)
 
     @cute.jit
-    def _eco_peak_move(self, base: Uint64, slab: cute.Pointer, epoch: Uint32):
-        """Try one legal full block or canonical tail from the uniquely heaviest rank."""
-        tid = Uint32(cute.arch.thread_idx()[0])
-        width = self.physical // self.ranks
+    def _eco_peak_ranks(self, slab: cute.Pointer):
+        """Read the current rank prices after the preceding move has committed."""
         high, second, donor, total = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
         for r in cutlass.range_constexpr(self.ranks):
             load = self._eco_s(slab, self.eco_T_off, Uint32(r))
@@ -1059,6 +1061,15 @@ class SM90GCMoERoleKernel:
                 second, high, donor = high, load, Uint32(r)
             else:
                 second = max(second, load)
+        return high, second, donor, total
+
+    @cute.jit
+    def _eco_peak_move(self, base: Uint64, slab: cute.Pointer, epoch: Uint32,
+                       high: Uint32, second: Uint32, donor: Uint32, total: Uint32,
+                       second_pass: cutlass.Constexpr):
+        """Commit at most one legal full block or canonical tail."""
+        tid = Uint32(cute.arch.thread_idx()[0])
+        width = self.physical // self.ranks
         key = Uint32(0)
         local = tid // Uint32(self.eco_max_copies)
         copy_idx = tid % Uint32(self.eco_max_copies)
@@ -1078,7 +1089,10 @@ class SM90GCMoERoleKernel:
                             shed, inc, fits = self._eco_transfer_cost(qa, qb, amount)
                             after = before + inc
                             peak = max(second, max(high - shed, after))
-                            if fits and peak < high and (Int32(after) - Int32(self.eco_slack)) * Int32(self.ranks) <= Int32(total):
+                            improves = peak < high
+                            if cutlass.const_expr(second_pass):
+                                improves = improves and high - peak >= Uint32(self.second_min_gain)
+                            if fits and improves and (Int32(after) - Int32(self.eco_slack)) * Int32(self.ranks) <= Int32(total):
                                 # Prefer an already active destination, then stable slot/copy/unit order.
                                 tie = Uint32(2047) - (tid * Uint32(2) + Uint32(part))
                                 key = max(key, ((high - peak) << Uint32(12)) |
@@ -1093,10 +1107,18 @@ class SM90GCMoERoleKernel:
                 selected = self._eco_s(slab, self.eco_grp_off, tid)
             selected = cute.arch.warp_redux_sync(selected, 'max')
             if tid == Uint32(0):
+                if cutlass.const_expr(self.second_min_gain > 0 and not second_pass):
+                    # Outside the warp-reduction slots; read after the existing CTA barrier.
+                    self._eco_set(slab, self.eco_grp_off, Uint32(self.threads // 32), selected)
                 if cutlass.const_expr(self.ready_clocks):
                     ready_record = self._ready_row(base, epoch)
-                    ready_record[3] = Uint64(selected >> Uint32(12))
-                    ready_record[5] = Uint64(high)
+                    gain = Uint64(selected >> Uint32(12))
+                    if cutlass.const_expr(second_pass):
+                        # High word: zero means skipped, otherwise 1 + accepted gain.
+                        ready_record[3] = ready_record[3] | ((gain + Uint64(1)) << Uint32(32))
+                    else:
+                        ready_record[3] = gain
+                        ready_record[5] = Uint64(high)
                 if selected != Uint32(0):
                     choice = Uint32(2047) - (selected & Uint32(2047))
                     pair, part = choice // Uint32(2), choice % Uint32(2)
@@ -1644,7 +1666,14 @@ class SM90GCMoERoleKernel:
             # Reuse the final price reduction that traced runs already perform.
             self._eco_rank_time(slab, self.eco_quota_off, self.eco_T_off)
             if warm:
-                self._eco_peak_move(base, slab, epoch)
+                high, second, donor, total = self._eco_peak_ranks(slab)
+                self._eco_peak_move(base, slab, epoch, high, second, donor, total, False)
+                if cutlass.const_expr(self.second_min_gain > 0):
+                    if self._eco_s(slab, self.eco_grp_off, Uint32(self.threads // 32)) != Uint32(0):
+                        high, second, donor, total = self._eco_peak_ranks(slab)
+                        # A single donor cannot lower the global peak below the runner-up.
+                        if high - second >= Uint32(self.second_min_gain):
+                            self._eco_peak_move(base, slab, epoch, high, second, donor, total, True)
         # ---- 8. publish quota / quota_start and the next warm state -------
         # quota_start is the offset of this copy's slice inside the expert's
         # canonical order: the sum of the quotas of the active copies that
