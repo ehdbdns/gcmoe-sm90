@@ -16,6 +16,8 @@ mask=${CUDA_VISIBLE_DEVICES-${SM100_GPU_UUIDS-}}
 if [[ ${CUDA_VISIBLE_DEVICES+x} && -z $mask ]]; then echo "empty allocation mask" >&2; exit 2; fi
 export CUDA_VISIBLE_DEVICES=''
 export PIP_DISABLE_PIP_VERSION_CHECK=1
+# Prefill and graph capture exercise the shapes needed by these fixed-batch runs.
+export VLLM_DEEP_GEMM_WARMUP=skip
 if [[ ! -x $base && -z ${GLM_RUNTIME_PYTHON:-} ]]; then
   for prev in "$(dirname "$(dirname "$root")")"/formal.*/results/base/bin/python; do
     [[ -x $prev ]] || continue
@@ -178,7 +180,12 @@ elif [[ ${GLM_REFIT4:-0} == 1 ]]; then
   "$fit_py" scripts/sm100/glm53_price.py historical "${GLM_PRICE_REFERENCE:?}" --output "$root/historical-price"
 fi
 export GC_MOE_ECO_CACHE_DIR="$root/eco-cache" TRITON_CACHE_DIR="$root/triton" VLLM_CACHE_ROOT="$root/vllm-cache"
-export DG_JIT_CACHE_DIR="$VLLM_CACHE_ROOT/deep_gemm"
+# Reuse machine code across jobs using the same private runtime and nvcc toolchain.
+dg_key=$({ realpath "$blib" "$DG_JIT_NVCC_COMPILER"; "$DG_JIT_NVCC_COMPILER" --version; } | sha256sum | cut -d' ' -f1)
+export DG_JIT_CACHE_DIR="$storage/deepgemm-$(id -u)/sm103-vllm031-cu130-$dg_key"
+(umask 077 && mkdir -p "$DG_JIT_CACHE_DIR")
+[[ -O "$DG_JIT_CACHE_DIR" && -w "$DG_JIT_CACHE_DIR" ]]
+echo "[prepare] DeepGEMM warmup=$VLLM_DEEP_GEMM_WARMUP cache=$DG_JIT_CACHE_DIR"
 export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=0
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
