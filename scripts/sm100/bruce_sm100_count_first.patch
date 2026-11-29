@@ -1,0 +1,285 @@
+diff --git a/gc_moe/eco/eco_count_exchange.cu b/gc_moe/eco/eco_count_exchange.cu
+new file mode 100644
+index 0000000..e25c0f6
+--- /dev/null
++++ b/gc_moe/eco/eco_count_exchange.cu
+@@ -0,0 +1,44 @@
++// The first graph node publishes this source rank's real, epoch-tagged count row.
++// It never polls peers. The existing plan consumer waits only for rows it reads.
++#include <cuda_runtime.h>
++#include <cstdint>
++
++extern "C" __global__ __launch_bounds__(256)
++void eco_count_exchange(uint8_t* buffer, const uint64_t* peers, uint32_t rank, uint32_t tokens) {
++    static_assert(ECO_E % 8 == 0 && ECO_P % 8 == 0, "unaligned count vectors");
++    __shared__ uint32_t counts[ECO_E];
++    const uint32_t tid = threadIdx.x;
++#if OFF_MEASUREMENT
++    auto* ticks = reinterpret_cast<uint64_t*>(buffer + OFF_COUNT_TICKS);
++    if (tid == 0)
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ticks[0]) :: "memory");
++#endif
++    for (uint32_t e = tid; e < ECO_E; e += blockDim.x)
++        counts[e] = 0;
++    __syncthreads();
++    const auto* routes = reinterpret_cast<const int64_t*>(buffer + OFF_TOPK);
++    for (uint32_t i = tid; i < tokens * ECO_TOPK; i += blockDim.x) {
++        const auto e = static_cast<uint64_t>(routes[i]);
++        if (e < ECO_E)
++            atomicAdd(&counts[e], 1u);
++    }
++    __syncthreads();
++
++    const auto epoch = *reinterpret_cast<volatile const uint32_t*>(buffer + OFF_EPOCH);
++    const uint32_t gen = epoch & 1u;
++    const uint32_t tag = (epoch / 2) % 3 + 1;
++    const uint32_t tags = (tag << 14) | (tag << 30);
++    const auto pack = [&](uint32_t e) { return tags | counts[e] | (counts[e+1] << 16); };
++    constexpr uint32_t vectors = ECO_E / 8;
++    for (uint32_t i = tid; i < ECO_R * vectors; i += blockDim.x) {
++        const uint32_t peer = i / vectors, first = 8 * (i % vectors);
++        auto* dst = reinterpret_cast<uint4*>(peers[peer] + OFF_ECO_COUNTS
++                            + ((gen * ECO_R + rank) * ECO_P + first) * sizeof(uint16_t));
++        *dst = make_uint4(pack(first), pack(first+2), pack(first+4), pack(first+6));
++    }
++#if OFF_MEASUREMENT
++    __syncthreads();  // all publishing lanes have issued stores, no peer acknowledgement
++    if (tid == 0)
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ticks[1]) :: "memory");
++#endif
++}
+diff --git a/gc_moe/eco/eco_unit_kernel.cu b/gc_moe/eco/eco_unit_kernel.cu
+index 887f668..24bf649 100644
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -82,7 +82,9 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+                 uint32_t rank, uint32_t num_tokens) {
+     // Count gathering
+     __shared__ alignas(16) uint16_t counts[kE];
++#if !ECO_EXTERNAL_COUNT_ROW
+     __shared__ alignas(16) uint32_t route_count[kE];
++#endif
+     __shared__ alignas(16) uint32_t sums[kE];   // global per-expert totals (count scan; separate so polling can start while other threads still write rows)
+     // Static tables: active copies expert-major ascending in `cslot`; per slot: logical expert, active copy count of
+     // its expert (0: passive), start of its expert's list; replicated experts split into small (<= 4 copies) / big
+@@ -137,6 +139,7 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     const auto* routes = reinterpret_cast<const int64_t*>(buffer + OFF_TOPK);
+     const uint32_t num_routes = num_tokens * ECO_TOPK;
+ 
++#if !ECO_EXTERNAL_COUNT_ROW
+     if (warp >= kFirstIndexWarp) {
+         // The count rows go out FIRST on the two index warps: route_count[] is ready a few us in, and rows sent
+         // this early drain ahead of the dispatch role's routing flood instead of queueing behind a ~10us staging
+@@ -157,6 +160,7 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+             milestone(17);
+     }
+ 
++#endif
+     // ---- static tables and the warm start (warp 0 + index warps, while the counts warps gather) ----------------
+     if (warp == 0 or warp >= kFirstIndexWarp) {
+         const uint32_t sid = warp == 0 ? tid : 32 + tid - kPlanThreads;
+@@ -303,6 +307,11 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+         // ---- counts (warps 1..15): this rank's row into every peer, then every source's row summed ------------
+         constexpr uint32_t kVectors = kE / 8;
+         const uint32_t helper = tid - 32;
++#if ECO_EXTERNAL_COUNT_ROW
++        for (uint32_t e = helper; e < kE; e += kHelpers)
++            sums[e] = 0;
++        helper_sync();
++#else
+         for (uint32_t e = helper; e < kE; e += kHelpers)
+             route_count[e] = sums[e] = 0;
+         helper_sync();
+@@ -319,6 +328,7 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+             stats[kP / kR + 44 + warp] = 11;
+         if (helper == 0)
+             milestone(16);
++#endif
+         // Entries `(tag << 14) | count`, eight per 16-byte store
+         const uint32_t tag = (epoch / 2) % 3 + 1, tag2 = (tag << 14) | (tag << 30);
+         // A thread owns one 8-expert column (16-byte loads, polled until all eight entries carry this call's tag)
+diff --git a/gc_moe/eco/plan.py b/gc_moe/eco/plan.py
+index fc09b39..00d3b25 100644
+--- a/gc_moe/eco/plan.py
++++ b/gc_moe/eco/plan.py
+@@ -70,9 +70,9 @@ def _cache_dir() -> str:
+     return path
+ 
+ 
+-def _source_digest() -> str:
++def _source_digest(source: str) -> str:
+     digest = hashlib.sha256()
+-    for name in _SOURCES:
++    for name in (_SOURCES if source == _SOURCES[0] else (source,)):
+         with open(os.path.join(_SOURCE_DIR, name), 'rb') as f:
+             digest.update(f.read())
+     return digest.hexdigest()
+@@ -81,13 +81,15 @@ def _source_digest() -> str:
+ @lru_cache(maxsize=64)
+ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_base: int,
+                      topk_offset: int, topk: int, capacity: int, unit: tuple,
+-                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0) -> bytes:
++                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0, count_mode: str = 'inline') -> bytes:
+     """Cubin of the plan role (`eco_unit_kernel.cu`, ECO_UNIT_THREADS threads) for one (P, R, E) configuration,
+     buffer layout (`eco_base`: the buffer's ECO region, `GCBufferLayout.eco_base`) and `unit` build (see
+     `eco_unit_config`)."""
+     if num_logical % 2 or num_physical % num_ranks or num_ranks > 64 or num_physical > 2048:
+         raise ValueError('ECO plan needs an even logical expert count, equal ranks <= 64 and <= 2048 slots')
+     staged, ready, ordinals = split_index_offsets(eco_base, num_ranks, num_physical)
++    if count_mode not in ('inline', 'publisher', 'consumer'):
++        raise ValueError('unexpected count row mode')
+     defines = {
+         "OFF_INDEX_STAGED": staged, "OFF_INDEX_READY": ready, "OFF_ORDINALS": ordinals,
+         "OFF_SOURCE_INDEX": SIGNAL_OFFSETS["size"],
+@@ -109,9 +111,15 @@ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_ba
+         'ECO_TRACE': int(trace),
+         'OFF_MEASUREMENT': measurement_offset,
+     }
++    source = 'eco_unit_kernel.cu'
++    if count_mode == 'publisher':
++        source = 'eco_count_exchange.cu'
++        defines['OFF_COUNT_TICKS'] = SIGNAL_OFFSETS['count_row_ticks']
++    elif count_mode == 'consumer':
++        defines['ECO_EXTERNAL_COUNT_ROW'] = 1
+     defines.update(zip(('UNIT_BM', 'UNIT_WB', 'UNIT_WA', 'UNIT_NR', 'UNIT_NRC', 'UNIT_HOP2'), unit))
+     flags = [f'-D{k}={v}u' if k.startswith('OFF_') else f'-D{k}={v}' for k, v in sorted(defines.items())]
+-    key = hashlib.sha256((_source_digest() + ' '.join(flags) + arch).encode()).hexdigest()[:32]
++    key = hashlib.sha256((_source_digest(source) + ' '.join(flags) + arch).encode()).hexdigest()[:32]
+     path = os.path.join(_cache_dir(), f'eco_plan_{key}.cubin')
+     if not os.path.exists(path):
+         # Temporary file in the cache directory: the rename stays on one filesystem (atomic)
+@@ -119,7 +127,7 @@ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_ba
+         os.close(fd)
+         try:
+             cmd = [_nvcc(), '-cubin', '-std=c++17', '-O3', f'-arch={arch}', '-lineinfo', *flags,
+-                   os.path.join(_SOURCE_DIR, 'eco_unit_kernel.cu'),
++                   os.path.join(_SOURCE_DIR, source),
+                    '-o', out]
+             result = subprocess.run(cmd, capture_output=True, text=True)
+             if result.returncode != 0:
+diff --git a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+index 86399d8..21efa1e 100644
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -217,7 +217,7 @@ def _get_or_compile_binaries(key: tuple, identity: CompilerIdentity,
+         binaries = _BINARY_CACHE.get(key)
+         if binaries is None:
+             binaries = tuple(compile_roles())
+-            if tuple(item.role for item in binaries) not in ((1, 2, 3), (1, 2, 3, 4), (1, 2, 3, 4, 5)):
++            if tuple(item.role for item in binaries) not in ((1, 2, 3), (1, 2, 3, 4), (1, 2, 3, 4, 5), (1, 2, 3, 4, 6)):
+                 raise RuntimeError('GC role compilation did not produce all three roles (and the ECO plan)')
+             if _compiler_identity(target) != identity:
+                 raise RuntimeError('compiler identity changed while compiling role binaries')
+@@ -638,7 +638,11 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     shared_prefetch = (eco and not _eco_helper and config.shared_experts == 1
+                        and config.tokens == 128 and config.block_m == 64
+                        and os.environ.get('GC_MOE_SM100_SHARED_PREFETCH') == '1')
+-    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
++    count_first = eco and os.environ.get('GC_MOE_SM100_COUNT_FIRST') == '1'
++    if count_first and (not plan_on_dispatch or _eco_helper or context.primary_ctx_roles
++                        or config.tokens != 128 or config.block_m != 64 or sym_buffer.group.size() != 8):
++        raise ValueError('count-first ECO requires EP8, M64, 128 rows and a communication-side plan SM')
++    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, count_first, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights, stats,
+                        nvlink_timeout_secs, routed_weight_linger,
+@@ -763,16 +767,17 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                             role_kernel.finalize_sms))
+                     if eco:
+                         # ECO plan role: nvcc cubin, static shared memory, one CTA on the dispatch SM left free
++                        def build_plan(mode):
++                            return compile_eco_plan(
++                                sym_buffer.num_experts, sym_buffer.group.size(), eco_logical, layout.eco_base,
++                                layout.views['topk_idx'].offset, sym_buffer.num_topk,
++                                sym_buffer.num_max_tokens_per_rank, unit, arch=compiler_target,
++                                measurement_offset=trace["trace_offset"], count_mode=mode)
+                         compiled_binaries.append(RoleBinary(
+-                            ECO_PLAN_ROLE,
+-                            compile_eco_plan(sym_buffer.num_experts, sym_buffer.group.size(), eco_logical,
+-                                             layout.eco_base,
+-                                             layout.views['topk_idx'].offset, sym_buffer.num_topk,
+-                                             sym_buffer.num_max_tokens_per_rank,
+-                                             unit, arch=compiler_target,
+-                                             measurement_offset=trace["trace_offset"]),
+-                            0,
+-                            ECO_UNIT_THREADS, 1, plan_on_dispatch))
++                            ECO_PLAN_ROLE, build_plan('consumer' if count_first else 'inline'),
++                            0, ECO_UNIT_THREADS, 1, plan_on_dispatch))
++                        if count_first:
++                            compiled_binaries.append(RoleBinary(6, build_plan('publisher'), 0, 256, 1))
+                     if helper_kernel is not None:
+                         helper_cubin = compile_kernel(
+                             helper_kernel,
+@@ -832,11 +837,14 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                        ctypes.c_void_p(eco_state.data_ptr() if eco_state is not None else 0),
+                        ctypes.c_void_p(0), ctypes.c_void_p(peers.data_ptr()),
+                        ctypes.c_uint32(sym_buffer.rank_idx), ctypes.c_uint32(config.tokens)),)
++        if count_first:
++            arguments += ((signal_arg, ctypes.c_void_p(peers.data_ptr()), rank_arg, token_arg),)
+         if _eco_helper:
+             arguments += ((signal_arg, peer_arg, rank_arg, token_arg,
+                            clamp_arg, alpha_arg, *map_args),)
+     if eco:
+         # The untimed A/A/B replay checks the role actually bound to each graph.
++        context.last_count_first = count_first, prepared.binaries[3].cubin
+         context.last_compute_prefetch = shared_prefetch, prepared.binaries[1].cubin
+     return list(prepared.binaries), arguments
+ 
+diff --git a/gc_moe/layout/gc_moe.py b/gc_moe/layout/gc_moe.py
+index a11e23c..55e4ae6 100644
+--- a/gc_moe/layout/gc_moe.py
++++ b/gc_moe/layout/gc_moe.py
+@@ -123,6 +123,7 @@ def _signal_offsets() -> dict[str, int]:
+         ('recv_parity', 1, 4),
+         ('role3_epoch', 1, 4),
+         ('routed_pool_blocks', 1, 4),
++        ('count_row_ticks', 2, 8),  # trace of the ECO count publisher, in header padding
+         ('combine_ready_grid_idx', MAX_RANKS, 8),
+         ('expert_send_count', MAX_EXPERTS, 8),
+         ('expert_recv_count', 2 * MAX_EXPERTS, 8),
+diff --git a/gc_moe/runtime/gc_moe.py b/gc_moe/runtime/gc_moe.py
+index 625f019..c7e80ac 100644
+--- a/gc_moe/runtime/gc_moe.py
++++ b/gc_moe/runtime/gc_moe.py
+@@ -209,7 +209,7 @@ class _ChildGraph:
+     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
+                  arguments: Sequence[_KernelArgs], *, shared_first: bool = False):
+         roles = [x.role for x in binaries]
+-        if roles not in ([1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4, 5]):
++        if roles not in ([1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4, 5], [1, 2, 3, 4, 6]):
+             raise ValueError('expected dispatch, compute, finalize (and ECO plan/helper) cubins')
+         if len(arguments) != len(binaries):
+             raise ValueError('expected one argument vector per role')
+@@ -219,13 +219,18 @@ class _ChildGraph:
+         self.arguments = tuple(arguments)
+         # Compute begins with shared-expert work. Insert that root first when
+         # requested. Dispatch and plan remain independently runnable roots.
+-        role_context = {1: 0, 2: 1, 3: 1, 4: 1, 5: 1}
++        role_context = {1: 0, 2: 1, 3: 1, 4: 1, 5: 1, 6: 0}
+         roles_order = (2, 1, 4, 5, 3) if shared_first else (1, 2, 4, 5, 3)
++        if 6 in roles:
++            # Count fan-out completes locally before any persistent role can start.
++            # In particular the root never polls an unlaunched local or remote role.
++            roles_order = (6, 2, 1, 4, 3)
+         order = [roles.index(role) for role in roles_order if role in roles]
+         try:
+             self.graph = _ok(cu.cuGraphCreate(0))
+             nodes = []
+             plan_node = None
++            count_node = None
+             for index in order:
+                 binary = binaries[index]
+                 loaded = owner._get_loaded_kernel(binary)
+@@ -250,8 +255,12 @@ class _ChildGraph:
+                 # finalize still depends on every other role.
+                 dependencies = list(nodes) if binary.role == 3 else \
+                     ([plan_node] if binary.role == 5 and plan_node is not None else [])
++                if count_node is not None and binary.role in (1, 2, 4):
++                    dependencies = [count_node]
+                 node = _ok(cu.cuGraphAddNode(self.graph, dependencies, None,
+                                              len(dependencies), params))
++                if binary.role == 6:
++                    count_node = node
+                 if binary.role == 4:
+                     plan_node = node
+                 if binary.role in (2, 5):

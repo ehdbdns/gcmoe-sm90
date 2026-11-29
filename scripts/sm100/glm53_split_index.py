@@ -159,6 +159,8 @@ def sample_times(folder, layer, *, eco=True, placement=None, dispatch_counts=Fal
         with np.load(path) as raw:
             c = raw["clocks"]
             graph = min(int(c[i]) for i in ((0, 1, 15) if eco else (0, 1)))
+            if "count_row_ticks" in raw:
+                graph = min(graph, int(raw["count_row_ticks"][0]))
             if "gate_start_ns" in raw:
                 graph = min(graph, int(raw["gate_start_ns"].item()))
             events = raw["events"].view(np.uint32)
@@ -171,6 +173,10 @@ def sample_times(folder, layer, *, eco=True, placement=None, dispatch_counts=Fal
                        graph_to_first_ready_us=(int(ticks.min())-graph)/1000,
                        graph_to_first_routed_us=(int(c[4])-graph)/1000,
                        graph_to_last_pull_us=(int(c[3])-graph)/1000)
+            if "count_row_ticks" in raw:
+                first, last = map(int, raw["count_row_ticks"])
+                row.update(count_exchange_us=(last-first)/1000, source_index_to_pull_us=(int(c[2])-int(c[0]))/1000,
+                           count_begin_to_first_pull_us=(int(c[2])-first)/1000)
             if "split_index_ticks" in raw:
                 staged, begin, end = map(int, raw["split_index_ticks"])
                 row.update(dispatch_to_singletons_sent_us=(staged-int(c[0]))/1000,

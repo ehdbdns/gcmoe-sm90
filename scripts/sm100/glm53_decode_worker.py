@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
+from glm53_matrix import BS, COUNT_FIRST, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -124,6 +124,8 @@ class Decode:
             self.ref_w = torch.zeros(shape, device="cuda", dtype=torch.float32)
         self.recv = torch.empty((STEPS + 1, 75, self.slots), dtype=torch.int32, device="cuda")
         self.clocks = torch.empty((STEPS + 1, 75, 21), dtype=torch.int64, device="cuda")
+        if COUNT_FIRST:
+            self.count_ticks = torch.empty((STEPS + 1, 75, 2), dtype=torch.int64, device="cuda")
         if ORDERED_START:
             self.gate_starts = torch.empty((STEPS + 1, 75), dtype=torch.int64, device="cuda")
         self.quota = torch.empty_like(self.recv) if ARM == "eco" and not PERFORMANCE_PAIR else None
@@ -227,6 +229,9 @@ class Decode:
             )
             head = buf.trace_header[: HEADER * 8].view(torch.int64)
             counts = buf.trace_header[HEADER * 8 :].view(torch.int32)[: self.slots]
+            if COUNT_FIRST:
+                ticks = buf.buffer.narrow(0, SIGNAL_OFFSETS["count_row_ticks"], 16).view(torch.int64)
+                self.count_ticks[:, col].index_copy_(0, idx, ticks.unsqueeze(0))
             if ORDERED_START:
                 gate_start = buf.buffer.narrow(0, SIGNAL_OFFSETS["first_gate_ns"], 8).view(torch.int64)
                 self.gate_starts[:, col].index_copy_(0, idx, gate_start)
@@ -240,6 +245,8 @@ class Decode:
                 self.quota[:, col].index_copy_(0, idx, quotas.unsqueeze(0))
             if layer in SAMPLE and torch.cuda.is_current_stream_capturing():
                 self.samples[layer] = snapshot(buf)
+                if COUNT_FIRST:
+                    self.samples[layer]["count_row_ticks"] = ticks.clone()
                 if ORDERED_START:
                     self.samples[layer]["gate_start_ns"] = gate_start.clone()
             if layer == 77:
@@ -323,6 +330,7 @@ class GlmWorker:
             "dispatch_sms": ctx.dispatch_sms,
             "compute_sms": ctx.compute_sms,
             "roles": ctx.ep8_roles,
+            **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
             **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH else {}),
             "trace_level": s.buf.trace_level,
             "stock_load_seconds": s.stock_load_seconds,
@@ -398,7 +406,7 @@ class GlmWorker:
 
     def glm_check_shared_prefetch(self):
         from glm53_shared_prefetch import replay_layer
-        return replay_layer(STATE)
+        return replay_layer(STATE, count_first=COUNT_FIRST)
 
     def glm_check_start(self):
         from glm53_ordered_start import check_order
@@ -407,6 +415,9 @@ class GlmWorker:
         s = STATE
         if self.phase != "stats" or s.pos.item() != 1:
             raise ValueError("expected first full statistics replay")
+        if COUNT_FIRST:
+            from glm53_count_first import check
+            return check(s.clocks[0].cpu().numpy(), s.count_ticks[0].cpu().numpy())
         return check_order(s.clocks[0].cpu().numpy(), s.gate_starts[0].cpu().numpy())
 
     def glm_profile(self, start):
@@ -442,6 +453,8 @@ class GlmWorker:
             if phase == "measure":
                 clocks = s.clocks[:-1].cpu().numpy()
                 extra = {}
+                if COUNT_FIRST:
+                    extra["count_row_ticks"] = s.count_ticks[:-1].cpu().numpy()
                 if ORDERED_START:
                     extra["gate_start_ns"] = s.gate_starts[:-1].cpu().numpy()
                 if PEAK_TWO:

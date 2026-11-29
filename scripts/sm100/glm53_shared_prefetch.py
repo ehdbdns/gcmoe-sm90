@@ -24,7 +24,7 @@ def historical_moe():
     return float(read_row(BASE, "eco8_peak2")["moe_us"])
 
 
-def replay_layer(s):
+def replay_layer(s, *, count_first=False):
     # Runs outside the two timing windows, on all ranks of the existing process group.
     import torch
     import torch.distributed as dist
@@ -55,9 +55,9 @@ def replay_layer(s):
                     torch.equal(frozen[3], s.ref_w[-2, -1]))
     scales = buf.shared_l1_acts_sf.index_select(0, s.shared_rows)
     outputs, counts, states, hashes = [], [], [], []
-    switch = "GC_MOE_SM100_SHARED_PREFETCH"
+    switch = "GC_MOE_SM100_COUNT_FIRST" if count_first else "GC_MOE_SM100_SHARED_PREFETCH"
     if os.environ.get(switch) != "1":
-        raise ValueError("formal ECO8 did not request shared prefetch")
+        raise ValueError(f"formal ECO8 did not enable {switch}")
     try:
         for enabled in (False, False, True):
             os.environ[switch] = str(int(enabled))
@@ -71,9 +71,9 @@ def replay_layer(s):
             prepare_role_binaries(config, y, *routed, buf, context=context, **opts)
             dist.barrier(group=s.group)
             fp8_fp4_gc_moe(y, *routed, buf, shared_recipe=(1, 128, 128), **opts)
-            active, cubin = context.last_compute_prefetch
+            active, cubin = context.last_count_first if count_first else context.last_compute_prefetch
             if active != enabled:
-                raise ValueError("A/A/B selected the wrong compute variant")
+                raise ValueError(f"A/A/B selected the wrong variant for {switch}")
             hashes.append(hashlib.sha256(cubin).hexdigest())
             outputs.append(y.clone())
             counts.append(buf.trace_header[HEADER*8:].view(torch.int32)[:s.slots].clone())

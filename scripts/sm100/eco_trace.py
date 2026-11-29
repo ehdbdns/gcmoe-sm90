@@ -192,6 +192,10 @@ def export(folder, prefix, *, check_quota=True):
             blocks = (counts + bm - 1) // bm
             common = dict(rank=rank, step=step, layer=layer, tokens=int(counts.sum()), m_blocks=int(blocks.sum()))
             graph = min(clocks[i] for i in ((0, 1, 15) if eco else (0, 1)))
+            count_row = None
+            if "count_row_ticks" in sample:
+                count_row = tuple(map(int, sample["count_row_ticks"]))
+                graph = min(graph, count_row[0])
             if "gate_start_ns" in sample:
                 first_gate = int(sample["gate_start_ns"].item())
                 graph = min(graph, first_gate)
@@ -213,8 +217,12 @@ def export(folder, prefix, *, check_quota=True):
                 overview.append(dict(ph="X", pid=rank, tid=track, name=name, ts=stamp(start),
                                      dur=stamp(end)-stamp(start), args=common))
 
+            if count_row is not None:
+                span("dispatch", "count exchange", *count_row)
+                detail.append(dict(overview[-1]))
             if common["tokens"]:
-                span("dispatch", "count exchange", clocks[0], clocks[2])
+                name = "source index exchange" if count_row is not None else "count exchange"
+                span("dispatch", name, clocks[0], clocks[2])
                 span("dispatch", "pull token", clocks[2], clocks[3])
                 span("compute", "wait token", clocks[14], clocks[4])
                 span("compute", "routed GEMM", clocks[4], clocks[7])

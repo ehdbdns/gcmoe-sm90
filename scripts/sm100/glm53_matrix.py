@@ -12,6 +12,7 @@ import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
+COUNT_FIRST = os.getenv("GLM_COUNT_FIRST") == "1"
 SHARED_PREFETCH = os.getenv("GLM_SHARED_PREFETCH") == "1"
 ORDERED_START = os.getenv("GLM_ORDERED_START") == "1"
 PEAK_TWO = os.getenv("GLM_PEAK_TWO") == "1"
@@ -19,6 +20,10 @@ PERFORMANCE_PAIR = PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") =
 PAIR_ARMS = ("eco8", "eco8_dispatch") if DISPATCH_PAIR else ("rr", "eco8")
 if PEAK_TWO:
     PAIR_ARMS = ("eco8_prefetch",) if SHARED_PREFETCH else ("eco8_peak2",)
+if COUNT_FIRST:
+    if not (SHARED_PREFETCH and PEAK_TWO) or ORDERED_START:
+        raise ValueError("count-first requires the concurrent prefetch ECO8 base")
+    PAIR_ARMS = ("eco8_count_first",)
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in (32, 64, 128):
@@ -157,6 +162,8 @@ def validate_refit_setup(arm, setup, native_setup=None):
         roles.append([4, 0, 1])
     if arm in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch"):
         roles[0], roles[1] = roles[1], roles[0]
+    if arm == "eco8_count_first":
+        roles.insert(0, [6, 0, 1])
     roles.append([3, 1, 64])
     if len(setup) != 8 or (native_setup is not None and len(native_setup) != 8):
         raise ValueError(f"{arm}: expected eight current and eight reference ranks")
@@ -164,6 +171,8 @@ def validate_refit_setup(arm, setup, native_setup=None):
         expected = dict(rank=rank, slots=slots,
                         block_m=BLOCK_M, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
                         eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
+        if COUNT_FIRST:
+            expected["count_first_active"] = True
         if SHARED_PREFETCH:
             expected["shared_prefetch_active"] = True
         if native_setup is not None:
@@ -258,6 +267,8 @@ def arm_run(root, arm):
     }
     if SHARED_PREFETCH:
         result["start_policy"] = "independent_roots_shared_l1_descriptor_prefetch"
+    if COUNT_FIRST:
+        result["start_policy"] = "count_row_fanout_then_independent_shared_dispatch_plan"
     if ORDERED_START:
         result["start_policy"] = "dispatch_epoch_then_shared_mma_then_plan"
     if DISPATCH_PAIR or PEAK_TWO:
@@ -326,9 +337,11 @@ def arm_run(root, arm):
                 rpc("glm_profile", True)
             if step(collect=not PERFORMANCE_PAIR) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
-            if ORDERED_START and phase == "stats" and i == 0:
+            if (COUNT_FIRST or ORDERED_START) and phase == "stats" and i == 0:
                 probe = rpc("glm_check_start")
                 (folder / "first-step-order.json").write_text(json.dumps(probe, indent=2) + "\n")
+                if COUNT_FIRST and any(r["rank_calls"] != 75 or r["violations"] for r in probe):
+                    raise ValueError("count-first failed on the first replay; see first-step-order.json")
             if sample:
                 rpc("glm_profile", False)
         result[phase] = rpc("glm_end")
@@ -340,7 +353,8 @@ def arm_run(root, arm):
         pending = folder / "timing-result.json"
         pending.write_text(json.dumps(result, indent=2))
         checks = rpc("glm_check_shared_prefetch")
-        (folder / "prefetch-output.json").write_text(json.dumps(checks, indent=2) + "\n")
+        output_name = "count-first-output.json" if COUNT_FIRST else "prefetch-output.json"
+        (folder / output_name).write_text(json.dumps(checks, indent=2) + "\n")
         from glm53_shared_prefetch import check_outputs
         check_outputs(checks)
         pending.replace(folder / "result.json")
@@ -456,6 +470,12 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         for k in [1, 15] if arm.startswith("eco") else [1]:
             start = np.minimum(start, clocks[:, :, :, k])
         gate = None
+        if COUNT_FIRST:
+            from glm53_count_first import summarize
+            ticks = np.stack([load(root, arm, "measure", r, "count_row_ticks") for r in range(8)], axis=2)
+            start_order = summarize(clocks, ticks)
+            gate = ticks[..., 0]
+            start = np.minimum(start, gate)
         if ORDERED_START:
             from glm53_ordered_start import check_order
             gate = np.stack([load(root, arm, "measure", r, "gate_start_ns") for r in range(8)], axis=2)
@@ -482,7 +502,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "m_ir": (m.max(-1) / m.mean(-1)).mean(),
         }
         if os.getenv("GLM_REFIT4") == "1":
-            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch"))
+            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch", "eco8_count_first"))
         if os.getenv("GLM_GRID_SOURCE"):
             if not PERFORMANCE_PAIR:
                 validate_refit_setup(arm, data["setup"], native["setup"])
@@ -540,7 +560,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             from glm53_launch_compare import phase_summary
             from glm53_split_index import sample_times
             phases[arm] = phase_summary(clocks, arm.startswith("eco"), gate)
-            if ORDERED_START:
+            if ORDERED_START or COUNT_FIRST:
                 phases[arm]["start_order"] = start_order
             slow = span.argmax(-1)[..., None]
             phases[arm].update(
@@ -563,6 +583,11 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
     for row in summaries:
+        if COUNT_FIRST:
+            from glm53_count_first import baseline
+            reference = baseline()
+            row.update(vs_prefetch_us=row["moe_us"]-reference, vs_prefetch_pct=100*(row["moe_us"]/reference-1))
+            continue
         if SHARED_PREFETCH:
             from glm53_shared_prefetch import historical_moe
             baseline = historical_moe()
@@ -614,7 +639,10 @@ if __name__ == "__main__":
         if DISPATCH_PAIR or PEAK_TWO:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, PAIR_ARMS, LAYERS)
-        if SHARED_PREFETCH:
+        if COUNT_FIRST:
+            from glm53_count_first import report
+            report(root, PAIR_ARMS[0])
+        elif SHARED_PREFETCH:
             from glm53_shared_prefetch import report
             report(root, PAIR_ARMS[0])
         elif PEAK_TWO:
