@@ -72,12 +72,14 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if arms != ["vanilla", "rr", "eco8", "eco12"] and not (arms == ["eco8"] and os.getenv("GLM_SPLIT_INDEX_REFERENCE")):
+        if arms == ["rr", "eco8"] and os.getenv("GLM_FIRST_L1_PAIR") == "1":
+            receipt["fairness_audit"] = "skipped"
+        elif arms != ["vanilla", "rr", "eco8", "eco12"] and not (arms == ["eco8"] and os.getenv("GLM_SPLIT_INDEX_REFERENCE")):
             raise ValueError("invalid GLM slot-budget schedule")
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
@@ -98,13 +100,17 @@ def collect(root, out, rc):
             if not f.is_file():
                 continue
             rel = f.relative_to(root)
+            public = f.name in ("setup.json", "result.json", "memory.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
+            if not public and receipt.get("fairness_audit") == "skipped":
+                receipt["files"].append({"path": str(rel), "bytes": f.stat().st_size})
+                continue
             with f.open("rb") as stream:
                 h = hashlib.sha256()
                 for block in iter(lambda: stream.read(1 << 20), b""):
                     h.update(block)
                 digest = h.hexdigest()
             row = {"path": str(rel), "bytes": f.stat().st_size, "sha256": digest}
-            if f.name in ("setup.json", "result.json", "memory.json") or f.name.endswith((".perfetto.json", ".ranks.json")):
+            if public:
                 dst = out / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if row["bytes"] < 45 << 20:

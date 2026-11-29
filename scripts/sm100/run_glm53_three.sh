@@ -54,6 +54,9 @@ fi
 if [[ ${GLM_SLOT_TOTALS:-0} == 1 ]]; then
   (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_slot_totals.patch")
 fi
+if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_rr_first_l1.patch")
+fi
 cp -R source/gc_moe/eplb "$root/upstream/gc_moe/"
 cp source/gc_moe/eco/meta_sm{90,100}.py "$root/upstream/gc_moe/eco/"
 blib=$("$base" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
@@ -170,7 +173,10 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
+if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+  "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
+  arms=(rr eco8)
+elif [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py stage "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(eco8)
 elif [[ ${GLM_GRID_SOURCE:-} == 32 ]]; then
@@ -231,7 +237,7 @@ print(",".join(native))
 GPU_ORDER
   )
 fi
-if [[ ${GLM_REFIT4:-0} == 1 ]]; then
+if [[ ${GLM_REFIT4:-0} == 1 && ${GLM_FIRST_L1_PAIR:-0} != 1 ]]; then
   if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
     reference="$repo/docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
   else
@@ -367,6 +373,10 @@ WARM
   pos=0
   retry=0
 done
+if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+  "$py" scripts/sm100/glm53_matrix.py report "$root"
+  exit 0
+fi
 if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py report "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   exit 0

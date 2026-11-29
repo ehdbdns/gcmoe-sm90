@@ -18,6 +18,7 @@ MODEL = Path(os.environ["GLM_MODEL"])
 LAYERS = tuple(range(3, 78))
 SAMPLE = (8, 20, 32)
 STEPS = 1000
+PERFORMANCE_PAIR = os.getenv("GLM_FIRST_L1_PAIR") == "1"
 STATE = None
 
 
@@ -112,18 +113,19 @@ class Decode:
         self.reader.close()
         self.pos = torch.zeros(1, device="cuda", dtype=torch.long)
         self.on = torch.zeros_like(self.pos)
-        self.tags = torch.full((STEPS + 1, 75), -1, device="cuda", dtype=torch.int32)
         shape = (STEPS + 1, 75, SOURCE, 8)
-        self.ids = torch.empty(shape, device="cuda", dtype=torch.int32)
-        self.gates = torch.empty(shape, device="cuda", dtype=torch.float32)
-        self.ref_i, self.ref_w = (
-            (self.ids, self.gates)
-            if ARM == "vanilla"
-            else (torch.zeros_like(self.ids), torch.zeros_like(self.gates))
-        )
+        if not PERFORMANCE_PAIR:
+            self.tags = torch.full((STEPS + 1, 75), -1, device="cuda", dtype=torch.int32)
+            self.ids = torch.empty(shape, device="cuda", dtype=torch.int32)
+            self.gates = torch.empty(shape, device="cuda", dtype=torch.float32)
+        if ARM == "vanilla":
+            self.ref_i, self.ref_w = self.ids, self.gates
+        else:
+            self.ref_i = torch.zeros(shape, device="cuda", dtype=torch.int32)
+            self.ref_w = torch.zeros(shape, device="cuda", dtype=torch.float32)
         self.recv = torch.empty((STEPS + 1, 75, self.slots), dtype=torch.int32, device="cuda")
         self.clocks = torch.empty((STEPS + 1, 75, 21), dtype=torch.int64, device="cuda")
-        self.quota = torch.empty_like(self.recv) if ARM == "eco" else None
+        self.quota = torch.empty_like(self.recv) if ARM == "eco" and not PERFORMANCE_PAIR else None
         self.rows = torch.arange(SOURCE, device="cuda")
         tile_rows = self.rows.remainder(self.bm)
         self.shared_rows = self.rows // self.bm * 128 + tile_rows.remainder(32) * 4 + tile_rows // 32
@@ -183,8 +185,9 @@ class Decode:
             )
             col = layer - 3
             idx = torch.where(self.on.bool(), self.pos.clamp(max=STEPS), STEPS)
-            self.ids[:, col].index_copy_(0, idx, ids.int().unsqueeze(0))
-            self.gates[:, col].index_copy_(0, idx, w.float().unsqueeze(0))
+            if not PERFORMANCE_PAIR:
+                self.ids[:, col].index_copy_(0, idx, ids.int().unsqueeze(0))
+                self.gates[:, col].index_copy_(0, idx, w.float().unsqueeze(0))
             if ARM != "vanilla":
                 ids = torch.where(self.on.bool(), self.ref_i[:, col].index_select(0, idx)[0], ids)
                 w = torch.where(self.on.bool(), self.ref_w[:, col].index_select(0, idx)[0], w)
@@ -225,8 +228,9 @@ class Decode:
             counts = buf.trace_header[HEADER * 8 :].view(torch.int32)[: self.slots]
             self.clocks[:, col].index_copy_(0, idx, head[:21].unsqueeze(0))
             self.recv[:, col].index_copy_(0, idx, counts.unsqueeze(0))
-            self.tags[:, col].index_fill_(0, idx, layer)
-            if ARM == "eco":
+            if not PERFORMANCE_PAIR:
+                self.tags[:, col].index_fill_(0, idx, layer)
+            if self.quota is not None:
                 off = buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_quota"] + 4 * self.rank * self.slots
                 quotas = buf.buffer.narrow(0, off, self.slots * 4).view(torch.int32)
                 self.quota[:, col].index_copy_(0, idx, quotas.unsqueeze(0))
@@ -284,7 +288,7 @@ class GlmWorker:
                 "GLM hooks did not reach all sampled decoder layers in the captured graph"
             )
         s.setup_complete = True
-        self.reference = install_tokens(self.model_runner, ROOT, capacity=2400)
+        self.reference = install_tokens(self.model_runner, ROOT, capacity=2400, audit=not PERFORMANCE_PAIR)
         stock_uva = sum(p.numel() * p.element_size() for p in self.model_runner.model.parameters()
                         if getattr(p, "_vllm_is_uva_offloaded", False))
         if SOURCE == 128 and not stock_uva:
@@ -350,7 +354,7 @@ class GlmWorker:
             if phase == "measure":
                 s.place()
             path = ROOT / f"{phase}-reference-{s.rank}.pt"
-            ri, rw = torch.load(path, weights_only=True, map_location="cpu")
+            ri, rw = torch.load(path, weights_only=True, map_location="cpu", mmap=PERFORMANCE_PAIR)
             for dst, src in ((s.ref_i[:-1], ri), (s.ref_w[:-1], rw)):
                 if dst.shape != src.shape or dst.dtype != src.dtype:
                     raise ValueError("reference bank incompatible")
@@ -358,15 +362,16 @@ class GlmWorker:
         if ARM == "eco":
             for state in s.maps.values():
                 state[3].zero_()
-        if os.getenv("GLM_REFIT4") == "1":
+        if not PERFORMANCE_PAIR and os.getenv("GLM_REFIT4") == "1":
             self.reference.source_batch = SOURCE
             self.reference.source_rank = s.rank
             self.reference.source_steps = 0
             self.reference.audit_source = True
         self.phase = phase
-        self.start_positions = self.reference.positions.clone()
+        if not PERFORMANCE_PAIR:
+            self.start_positions = self.reference.positions.clone()
         self.prefill_diff = 0
-        if phase == "stats" and ARM != "vanilla":
+        if not PERFORMANCE_PAIR and phase == "stats" and ARM != "vanilla":
             mask = (
                 torch.arange(self.reference.native.shape[1], device="cuda")[None, :]
                 < self.start_positions[:, None]
@@ -377,7 +382,8 @@ class GlmWorker:
         if s.rank == 0:
             print(f"[GLM] {LABEL} {phase}: continuing with this engine's resident KV", flush=True)
         s.full_replays = 0
-        s.tags.fill_(-1)
+        if not PERFORMANCE_PAIR:
+            s.tags.fill_(-1)
         s.pos.zero_()
         s.on.fill_(1)
         torch.cuda.synchronize()
@@ -393,9 +399,8 @@ class GlmWorker:
             folder = ROOT / LABEL / "perfetto"
             ticks = self.window.finish(folder / f"step0002-rank{s.rank}.kineto.json")
             for layer, sample in s.samples.items():
-                if not torch.equal(sample["counts"], s.recv[1, layer - 3]) or not torch.equal(
-                    sample["clocks"], s.clocks[1, layer - 3]
-                ):
+                if not PERFORMANCE_PAIR and (not torch.equal(sample["counts"], s.recv[1, layer - 3])
+                                            or not torch.equal(sample["clocks"], s.clocks[1, layer - 3])):
                     raise ValueError("captured sample differs from replay 2 archive")
                 save_sample(sample, ticks, folder, rank=s.rank, step=2, layer=layer, block_m=s.bm)
             del self.window
@@ -407,12 +412,17 @@ class GlmWorker:
         if (
             int(s.pos.item()) != STEPS
             or s.full_replays != STEPS
-            or not torch.equal(s.tags[:-1], torch.arange(3, 78, device="cuda").expand(STEPS, -1))
+            or (not PERFORMANCE_PAIR and not torch.equal(s.tags[:-1], torch.arange(3, 78, device="cuda").expand(STEPS, -1)))
         ):
             raise ValueError(f"missing calls: steps={s.pos.item()} full_replays={s.full_replays}")
         phase = self.phase
         self.phase = None
         folder = ROOT / LABEL
+        if PERFORMANCE_PAIR:
+            if phase == "measure":
+                np.savez(folder / f"measure-rank{s.rank}.npz", counts=s.recv[:-1].cpu().numpy(),
+                         clocks=s.clocks[:-1].cpu().numpy(), bm=s.bm)
+            return {"boundary": {"kv_mode": "in_process"}, "full_replays": s.full_replays}
         ids, gates = s.ids[:-1].cpu(), s.gates[:-1].cpu()
         if ARM == "vanilla":
             torch.save((ids, gates), ROOT / f"{phase}-reference-{s.rank}.pt")

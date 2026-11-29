@@ -1,0 +1,174 @@
+diff --git a/gc_moe/scheduler/gc_moe.py b/gc_moe/scheduler/gc_moe.py
+index 4ca8cbb..1debe93 100644
+--- a/gc_moe/scheduler/gc_moe.py
++++ b/gc_moe/scheduler/gc_moe.py
+@@ -242,16 +242,16 @@ def fixed_rows(signals, epoch, ranks: cutlass.Constexpr, slots: cutlass.Constexp
+ 
+ 
+ @cute.jit
+-def wait_fixed_total(sums, slot, ranks: cutlass.Constexpr):
++def wait_fixed_total(sums, slot, reports: cutlass.Constexpr):
+     ptr = sums + slot * Uint32(2)
+     word = ld_acquire_sys_u64(ptr)
+-    while Uint32(word >> 32) != Uint32(ranks):
++    while Uint32(word >> 32) != Uint32(reports):
+         word = ld_acquire_sys_u64(ptr)
+     return Uint32(word)
+ 
+ 
+ @cute.jit
+-def snapshot_fixed_totals(counts, sums, num_fixed, lane, ranks: cutlass.Constexpr, slots: cutlass.Constexpr):
++def snapshot_fixed_totals(counts, sums, num_fixed, lane, reports: cutlass.Constexpr, slots: cutlass.Constexpr):
+     # One coalesced, non-blocking probe for the whole slot wave. A late
+     # publication stays pending until that slot is actually needed.
+     for wave in cutlass.range_constexpr((slots + 31) // 32):
+@@ -259,18 +259,18 @@ def snapshot_fixed_totals(counts, sums, num_fixed, lane, ranks: cutlass.Constexp
+         total = Uint32(0)
+         if slot < num_fixed:
+             word = ld_acquire_sys_u64(sums + slot * Uint32(2))
+-            total = Uint32(word) if Uint32(word >> 32) == Uint32(ranks) else Uint32(0xffffffff)
++            total = Uint32(word) if Uint32(word >> 32) == Uint32(reports) else Uint32(0xffffffff)
+         counts[wave] = total
+     cute.arch.sync_warp()
+ 
+ 
+ @cute.jit
+-def acquire_fixed_slot(counts, sums, slot, lane, ranks: cutlass.Constexpr, slots: cutlass.Constexpr):
++def acquire_fixed_slot(counts, sums, slot, lane, reports: cutlass.Constexpr, slots: cutlass.Constexpr):
+     total = cached_num_tokens(counts, Int32(slot), lane, slots)
+     if total == Uint32(0xffffffff):
+         owned = Uint32(0)
+         if lane == slot % Uint32(32):
+-            owned = wait_fixed_total(sums, slot, ranks)
++            owned = wait_fixed_total(sums, slot, reports)
+             for wave in cutlass.range_constexpr((slots + 31) // 32):
+                 if slot // Uint32(32) == Uint32(wave):
+                     counts[wave] = owned
+@@ -358,7 +358,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+     # GCMoEScheduler. The count cache survives routed L1/L2 task
+     # claims, without an E-dependent shared prefix allocation.
+     eco_epoch = Uint32(0)
+-    eco_num_fixed = Uint32(0)
++    eco_num_fixed = Uint32(local_experts)
++    # RR receives one contribution per dispatch CTA; ECO aggregates once per source.
++    reports = num_ranks if cutlass.const_expr(eco) else dispatch_sms * num_ranks
+     eco_plan_loaded = Uint32(0)
+     first_l1_issued = Uint32(0)
+     first_l1_exhausted = False
+@@ -371,34 +373,35 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+         eco_num_fixed = Uint32(descriptor)
+         if eco_num_fixed == Uint32(local_experts):
+             eco_plan_loaded = Uint32(1)
+-        snapshot_fixed_totals(expert_counts, recv_ptr, eco_num_fixed, Uint32(lane), num_ranks, local_experts)
+-        if eco_num_fixed == Uint32(0):
+-            if elect_one_sync():
+-                wait_fixed_total(recv_ptr, Uint32(0), num_ranks)
+-            cute.arch.sync_warp()
+-        else:
+-            # Resolve the first real ticket using only its required prefix.
+-            # Crossing the end of that prefix requires the actual replica quotas.
+-            wait_task_slot(empty, iteration)
+-            ticket = claim_task(l1_count_ptr, lane)
+-            target = ticket // Uint32(l1_clusters)
+-            slot = Uint32(0)
+-            base = Uint32(0)
+-            blocks = Uint32(0)
+-            total = Uint32(0)
+-            while slot < eco_num_fixed and target >= base + blocks:
+-                base += blocks
+-                total = acquire_fixed_slot(expert_counts, recv_ptr, slot, Uint32(lane),
+-                                           num_ranks, local_experts)
+-                blocks = (total + Uint32(block_m - 1)) // Uint32(block_m)
+-                slot += Uint32(1)
+-            owner = slot - Uint32(1)
+-            m = Uint32(0)
+-            valid = Uint32(0)
+-            if target < base + blocks:
+-                m = target - base
+-                valid = min(Uint32(block_m), total - m * Uint32(block_m))
+-            elif eco_num_fixed < Uint32(local_experts):
++    snapshot_fixed_totals(expert_counts, recv_ptr, eco_num_fixed, Uint32(lane), reports, local_experts)
++    if eco_num_fixed == Uint32(0):
++        if elect_one_sync():
++            wait_fixed_total(recv_ptr, Uint32(0), reports)
++        cute.arch.sync_warp()
++    else:
++        # Resolve the first real ticket using only its required prefix.
++        # Crossing the end of that prefix requires the actual replica quotas.
++        wait_task_slot(empty, iteration)
++        ticket = claim_task(l1_count_ptr, lane)
++        target = ticket // Uint32(l1_clusters)
++        slot = Uint32(0)
++        base = Uint32(0)
++        blocks = Uint32(0)
++        total = Uint32(0)
++        while slot < eco_num_fixed and target >= base + blocks:
++            base += blocks
++            total = acquire_fixed_slot(expert_counts, recv_ptr, slot, Uint32(lane),
++                                       reports, local_experts)
++            blocks = (total + Uint32(block_m - 1)) // Uint32(block_m)
++            slot += Uint32(1)
++        owner = slot - Uint32(1)
++        m = Uint32(0)
++        valid = Uint32(0)
++        if target < base + blocks:
++            m = target - base
++            valid = min(Uint32(block_m), total - m * Uint32(block_m))
++        elif cutlass.const_expr(eco):
++            if eco_num_fixed < Uint32(local_experts):
+                 limit = eco_load_replicas(signals, rank_idx, eco_epoch, eco_num_fixed,
+                                           expert_counts, lane, local_experts, block_m,
+                                           eco_base, eco_trace, block)
+@@ -406,30 +409,20 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+                 if target < limit:
+                     owner, m, valid = locate_routed_pool_block(
+                         expert_counts, target, Uint32(lane), local_experts, block_m)
+-            if valid > Uint32(0):
+-                publish_iteration(task, full, iteration, lane, Uint32(GCBlockPhase.Linear1),
+-                                  owner, m, ticket % Uint32(l1_clusters), target, valid,
+-                                  Uint32(2 * intermediate), Uint32(hidden))
+-                iteration += Uint32(1)
+-                first_l1_issued = Uint32(1)
+-            else:
+-                first_l1_exhausted = True
+-        for wave in cutlass.range_constexpr((local_experts + 31) // 32):
+-            if expert_counts[wave] == Uint32(0xffffffff):
+-                expert_counts[wave] = wait_fixed_total(recv_ptr, Uint32(wave * 32 + lane), num_ranks)
++        if valid > Uint32(0):
++            publish_iteration(task, full, iteration, lane, Uint32(GCBlockPhase.Linear1),
++                              owner, m, ticket % Uint32(l1_clusters), target, valid,
++                              Uint32(2 * intermediate), Uint32(hidden))
++            iteration += Uint32(1)
++            first_l1_issued = Uint32(1)
++        else:
++            first_l1_exhausted = True
++    for wave in cutlass.range_constexpr((local_experts + 31) // 32):
++        if expert_counts[wave] == Uint32(0xffffffff):
++            expert_counts[wave] = wait_fixed_total(recv_ptr, Uint32(wave * 32 + lane), reports)
++    if cutlass.const_expr(eco):
+         eco_trace_point(signals, 10, False, eco_trace, eco_base)
+         eco_trace_ring_point(signals, 4, block, eco_trace, eco_base)
+-    else:
+-        for wave in cutlass.range_constexpr(
+-                (local_experts + 31) // 32):
+-            local_expert = Uint32(wave * 32 + lane)
+-            count = Uint64(0)
+-            if local_expert < Uint32(local_experts):
+-                while Uint32(count >> 32) != Uint32(
+-                        dispatch_sms * num_ranks):
+-                    count = ld_volatile_u64(recv_ptr + local_expert * 2)
+-                count = ld_acquire_sys_u64(recv_ptr + local_expert * 2)
+-            expert_counts[wave] = Uint32(count)
+     cute.arch.sync_warp()
+     lane_m_blocks = Uint32(0)
+     for wave in cutlass.range_constexpr(
+@@ -469,8 +462,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+         l1_warmup = min(total_l1_waves,
+                         max(Uint32(first_l2_warmup), interleave_warmup))
+     l1_done = Uint32(0xffffffff)
+-    if cutlass.const_expr(eco):
+-        l1_warmup = l1_done if first_l1_exhausted else l1_warmup - first_l1_issued
++    l1_warmup = l1_done if first_l1_exhausted else l1_warmup - first_l1_issued
+     # Typed before the loop for both count-loading paths (CuTe DSL joins need one type)
+     local_expert = Uint32(0)
+     scheduling = True

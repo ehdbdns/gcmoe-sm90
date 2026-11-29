@@ -166,7 +166,7 @@ def absolute(rows, rank, stamp, common, split_index=False):
     return events
 
 
-def export(folder, prefix):
+def export(folder, prefix, *, check_quota=True):
     paths = [folder / f"{prefix.split('-layer')[0]}-rank{r}.kineto.json" for r in range(8)]
     epoch = min(int(json.loads(p.read_text())["baseTimeNanoseconds"]) for p in paths)
     overview, detail, ranks = [], [], []
@@ -178,7 +178,7 @@ def export(folder, prefix):
             if rank != int(sample["rank"]) or bm <= 0 or np.any(counts < 0):
                 raise ValueError("invalid rank, BM, or receive counts")
             eco = "quota" in sample
-            if eco and not np.array_equal(counts, sample["quota"]):
+            if eco and check_quota and not np.array_equal(counts, sample["quota"]):
                 raise ValueError(f"rank {rank} actual pulls differ from plan quota")
             stamp, error = calibration(path, sample["ticks"], epoch)
             blocks = (counts + bm - 1) // bm

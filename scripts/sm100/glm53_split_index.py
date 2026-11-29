@@ -54,6 +54,14 @@ def stage(root, source):
         shutil.copyfile(source/name, root/name)
 
 
+def pair_inputs(root, source):
+    check_separate(source, root)
+    names = ["model", "prompts.json", "tokens.json", "placement-extra1.npy", "placement-extra8.npy"]
+    names.extend(f"{phase}-reference-{rank}.pt" for phase in ("stats", "measure") for rank in range(8))
+    for name in names:
+        (root / name).symlink_to((source / name).resolve(strict=True))
+
+
 def verify_pulls(events, placement, routes):
     # Check the index actually dereferenced on the GPU. Counts alone cannot
     # detect a duplicate source row paired with a missing row of the same expert.
@@ -116,13 +124,13 @@ def verify_slot_totals(events, placement, routes, ranks):
     return {"singleton_slots": len(expected), "two_cta_tiles": checked}
 
 
-def sample_times(folder, layer):
+def sample_times(folder, layer, *, eco=True):
     rows = []
     for rank in range(8):
         path = folder / f"step0002-layer{layer:02}-rank{rank}.npz"
         with np.load(path) as raw:
             c = raw["clocks"]
-            graph = min(int(c[i]) for i in (0, 1, 15))
+            graph = min(int(c[i]) for i in ((0, 1, 15) if eco else (0, 1)))
             events = raw["events"].view(np.uint32)
             ready = events[events[:, 2] == 12]
             if not len(ready):
@@ -242,8 +250,8 @@ def report(root, source):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("stage", "report"))
+    p.add_argument("action", choices=("stage", "report", "pair-inputs"))
     p.add_argument("root", type=Path)
     p.add_argument("source", type=Path)
     args = p.parse_args()
-    (stage if args.action == "stage" else report)(args.root.resolve(), args.source.resolve())
+    {"stage": stage, "report": report, "pair-inputs": pair_inputs}[args.action](args.root.resolve(), args.source.resolve())

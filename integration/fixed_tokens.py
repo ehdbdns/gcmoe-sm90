@@ -9,7 +9,7 @@ import torch
 
 
 class ReferenceTokens:
-    def __init__(self, tokens, device, capacity=None, follow_native=None):
+    def __init__(self, tokens, device, capacity=None, follow_native=None, audit=True):
         self.keys = {f'req{i}': i for i in range(len(tokens))}
         lengths = [len(tokens[key]) for key in self.keys]
         width = max(lengths) if capacity is None else capacity
@@ -22,8 +22,8 @@ class ReferenceTokens:
         self.table = table.to(device)
         self.lengths = torch.tensor(lengths, device=device)
         self.positions = torch.zeros_like(self.lengths)
-        self.native = torch.full_like(self.table, -1)
-        self.batch_hash = hashlib.sha256()
+        self.native = torch.full_like(self.table, -1) if audit else None
+        self.batch_hash = hashlib.sha256() if audit else None
         self.device = device
         self.source_batch = int(os.getenv("GC_MOE_SOURCE_BATCH", "0"))
         self.audit_source = False
@@ -36,7 +36,8 @@ class ReferenceTokens:
         # Chunked-prefill rows can have num_sampled=0. They retain their
         # position until the first token is actually accepted.
         indices = [self.keys[key] for key in req_ids]
-        self.batch_hash.update(array('i', [len(indices), *indices]).tobytes())
+        if self.batch_hash is not None:
+            self.batch_hash.update(array('i', [len(indices), *indices]).tobytes())
         if self.audit_source:
             b = self.source_batch
             if len(indices) != 8 * b or len(set(indices)) != 8 * b:
@@ -49,7 +50,8 @@ class ReferenceTokens:
             self.source_steps += 1
         rows = torch.tensor(indices, device=self.device)
         pos = self.positions.index_select(0, rows)
-        self.native[rows, pos] = sampled[:, 0].long()
+        if self.native is not None:
+            self.native[rows, pos] = sampled[:, 0].long()
         expected = self.table[rows, pos]
         if self.follow_native is not None:
             expected = torch.where(self.follow_native, sampled[:, 0], expected)
@@ -104,7 +106,7 @@ class ReferenceTokens:
         return values
 
 
-def install(runner, directory, capacity=None):
+def install(runner, directory, capacity=None, *, audit=True):
     # V2 computes its native greedy sample and gathers TP shards inside
     # sample(). Replace the result before KV bookkeeping and frontend export.
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -120,7 +122,7 @@ def install(runner, directory, capacity=None):
     else:
         with (Path(directory) / 'tokens.json').open() as src:
             tokens = json.load(src)['tokens']
-    reference = ReferenceTokens(tokens, runner.device, capacity, follow_native)
+    reference = ReferenceTokens(tokens, runner.device, capacity, follow_native, audit)
     trace_hidden = os.environ.get("GC_MOE_PREFIX_HIDDEN_AA") == "1"
     if trace_hidden:
         if os.environ.get("GC_MOE_PREFIX_DIAG") != "1":
@@ -139,7 +141,8 @@ def install(runner, directory, capacity=None):
         offsets = input_batch.query_start_loc_np[:input_batch.num_reqs + 1]
         if reference.audit_source and (offsets[0] != 0 or not ((offsets[1:] - offsets[:-1]) == 1).all()):
             raise ValueError("source batch contains padding or multiple input tokens for a request")
-        reference.batch_hash.update(offsets.tobytes())
+        if reference.batch_hash is not None:
+            reference.batch_hash.update(offsets.tobytes())
         if trace_hidden:
             # logits_indices picks the last hidden row for each mixed-prefill
             # request. Drop chunk rows which have no accepted sample.

@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
+PERFORMANCE_PAIR = os.getenv("GLM_FIRST_L1_PAIR") == "1"
+PAIR_ARMS = ("rr", "eco8")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in (32, 64, 128):
@@ -237,13 +239,17 @@ def arm_run(root, arm):
     result = {
         "arm": arm,
         "setup": rpc("glm_setup"),
-        "prompt_sha256": hashlib.sha256((root / "prompts.json").read_bytes()).hexdigest(),
     }
+    if PERFORMANCE_PAIR:
+        result["fairness_audit"] = "skipped"
+        (folder / "setup.json").write_text(json.dumps(result, indent=2) + "\n")
+    else:
+        result["prompt_sha256"] = hashlib.sha256((root / "prompts.json").read_bytes()).hexdigest()
     if os.environ.get("GLM_LAUNCH_REFERENCE") and any(
         [role[0] for role in worker["roles"]] != [2, 1, 4, 3] for worker in result["setup"]
     ):
         raise ValueError("shared-first ECO graph was not installed on every rank")
-    if os.getenv("GLM_REFIT4") == "1":
+    if not PERFORMANCE_PAIR and os.getenv("GLM_REFIT4") == "1":
         from glm53_price import PUBLIC
         (folder / "setup.json").write_text(json.dumps(result, indent=2) + "\n")
         if os.getenv("GLM_GRID_SOURCE"):
@@ -269,10 +275,11 @@ def arm_run(root, arm):
     for key, prompt in zip(tokens, prompts):
         engine.add_request(key, {"prompt_token_ids": prompt}, params)
 
-    def step():
+    def step(collect=True):
         outputs = engine.step()
-        for out in outputs:
-            tokens[out.request_id].extend(out.outputs[0].token_ids)
+        if collect:
+            for out in outputs:
+                tokens[out.request_id].extend(out.outputs[0].token_ids)
         return sum(len(out.outputs[0].token_ids) for out in outputs)
 
     while not all(tokens.values()):
@@ -294,19 +301,21 @@ def arm_run(root, arm):
             sample = phase == "measure" and i == 1
             if sample:
                 rpc("glm_profile", True)
-            if step() != BS:
+            if step(collect=not PERFORMANCE_PAIR) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
             if sample:
                 rpc("glm_profile", False)
         result[phase] = rpc("glm_end")
-        result[phase + "_wall_s_with_audit"] = time.monotonic() - t
+        elapsed_key = phase + ("_wall_s" if PERFORMANCE_PAIR else "_wall_s_with_audit")
+        result[elapsed_key] = time.monotonic() - t
         print(f"{arm} {phase} complete", flush=True)
     if arm == "vanilla":
         (root / "tokens.json").write_text(json.dumps({"tokens": tokens}))
-    elif tokens != json.loads((root / "tokens.json").read_text())["tokens"]:
+    elif not PERFORMANCE_PAIR and tokens != json.loads((root / "tokens.json").read_text())["tokens"]:
         raise ValueError("returned feedback differs")
-    for layer in LAYERS:
-        export(folder / "perfetto", f"step0002-layer{layer:02d}")
+    if not PERFORMANCE_PAIR:
+        for layer in LAYERS:
+            export(folder / "perfetto", f"step0002-layer{layer:02d}")
     (folder / "result.json").write_text(json.dumps(result, indent=2))
 
 
@@ -330,10 +339,47 @@ def kv_mode(record):
     return "restored_stream" if record["readback_sha256"] is None else "restored_readback"
 
 
+def audit_cohort(arm, data, native):
+    if data["prompt_sha256"] != native["prompt_sha256"]:
+        raise ValueError(f"{arm}: a different request batch was measured")
+    paired = True
+    kv_modes = {}
+    for phase in ("stats", "measure"):
+        if os.getenv("GLM_REFIT4") == "1":
+            owners = [v["source_requests"] for v in data[phase]]
+            if (len(owners) != 8 or any(len(s) != SOURCE for s in owners)
+                    or sorted(i for s in owners for i in s) != list(range(BS))
+                    or owners != [v["source_requests"] for v in native["stats"]]
+                    or any(v["source_steps"] != 1000 for v in data[phase])):
+                raise ValueError(f"{arm}: source assignment differs in {phase}")
+        if len(data[phase]) != 8 or len(native[phase]) != 8:
+            raise ValueError(f"{arm} {phase}: missing rank results")
+        modes = sorted({kv_mode(w["boundary"]) for w in data[phase]})
+        kv_modes[f"{phase}_kv_mode"] = "+".join(modes)
+        for r, recv in enumerate(data[phase]):
+            ref = native[phase][r]
+            observed, baseline = (checked_boundary(w["boundary"]) for w in (recv, ref))
+            if observed is not None and baseline is not None and observed != baseline:
+                raise ValueError(f"{arm} {phase} rank{r}: archived checkpoint evidence differs")
+            if recv["batch_order"] != ref["batch_order"]:
+                raise ValueError(f"{arm} {phase} rank{r}: request order differs")
+            paired &= not any(
+                recv[k]
+                for k in (
+                    "raw_gate_id_diff",
+                    "raw_gate_weight_diff",
+                    "native_top1_diff",
+                    "prefill_native_diff",
+                )
+            )
+    return paired, kv_modes
+
+
 def reduce(root, arms=ARMS, filename="main.csv"):
     slot_budgets = os.getenv("GLM_SLOT_BUDGETS") == "1"
-    native = json.loads((root / "vanilla/result.json").read_text())
+    native = None if PERFORMANCE_PAIR else json.loads((root / "vanilla/result.json").read_text())
     summaries = []
+    phases = {}
     for arm in arms:
         data = json.loads((root / arm / "result.json").read_text())
         if slot_budgets and data["arm"] != arm:
@@ -343,38 +389,13 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             plan_rows = np.load(placement_file(root, extra), allow_pickle=False)
             if slot_budgets and plan_rows.shape != (75, 8 * (32 + extra)):
                 raise ValueError(f"{arm}: wrong policy capacity")
-        if data["prompt_sha256"] != native["prompt_sha256"]:
-            raise ValueError(f"{arm}: a different request batch was measured")
-        paired = True
-        kv_modes = {}
-        for phase in ("stats", "measure"):
-            if os.getenv("GLM_REFIT4") == "1":
-                owners = [v["source_requests"] for v in data[phase]]
-                if (len(owners) != 8 or any(len(s) != SOURCE for s in owners)
-                        or sorted(i for s in owners for i in s) != list(range(BS))
-                        or owners != [v["source_requests"] for v in native["stats"]]
-                        or any(v["source_steps"] != 1000 for v in data[phase])):
-                    raise ValueError(f"{arm}: source assignment differs in {phase}")
-            if len(data[phase]) != 8 or len(native[phase]) != 8:
-                raise ValueError(f"{arm} {phase}: missing rank results")
-            modes = sorted({kv_mode(w["boundary"]) for w in data[phase]})
-            kv_modes[f"{phase}_kv_mode"] = "+".join(modes)
-            for r, recv in enumerate(data[phase]):
-                ref = native[phase][r]
-                observed, baseline = (checked_boundary(w["boundary"]) for w in (recv, ref))
-                if observed is not None and baseline is not None and observed != baseline:
-                    raise ValueError(f"{arm} {phase} rank{r}: archived checkpoint evidence differs")
-                if recv["batch_order"] != ref["batch_order"]:
-                    raise ValueError(f"{arm} {phase} rank{r}: request order differs")
-                paired &= not any(
-                    recv[k]
-                    for k in (
-                        "raw_gate_id_diff",
-                        "raw_gate_weight_diff",
-                        "native_top1_diff",
-                        "prefill_native_diff",
-                    )
-                )
+        if PERFORMANCE_PAIR:
+            kv_modes = {f"{p}_kv_mode": "+".join(sorted({kv_mode(r["boundary"]) for r in data[p]}))
+                        for p in ("stats", "measure")}
+            pairing = {"fairness_audit": "skipped"}
+        else:
+            paired, kv_modes = audit_cohort(arm, data, native)
+            pairing = {"full_native_match": paired}
         counts = np.stack([load(root, arm, "measure", r, "counts") for r in range(8)], axis=2)
         clocks = np.stack([load(root, arm, "measure", r, "clocks") for r in range(8)], axis=2)
         bm_values = {x["block_m"] for x in data["setup"]}
@@ -386,7 +407,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         bm = bm_values.pop()
         if arm == "vanilla":
             ref_counts = counts.reshape(1000, 75, 256)
-        else:
+        elif not PERFORMANCE_PAIR:
             for j, row in enumerate(plan_rows):
                 totals = np.zeros((256, 1000), np.int32)
                 np.add.at(totals, row, counts[:, j].reshape(1000, plan_rows.shape[1]).T)
@@ -406,7 +427,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "bs": BS,
             "extra_slots_per_rank": width - 32,
             "bm": bm,
-            "full_native_match": bool(paired),
+            **pairing,
             **kv_modes,
             "moe_us": span.max(-1).mean() / 1000,
             "token_ir": (t.max(-1) / t.mean(-1)).mean(),
@@ -419,7 +440,8 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         if os.getenv("GLM_REFIT4") == "1":
             row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=True)
         if os.getenv("GLM_GRID_SOURCE"):
-            validate_refit_setup(arm, data["setup"], native["setup"])
+            if not PERFORMANCE_PAIR:
+                validate_refit_setup(arm, data["setup"], native["setup"])
             row.update(native_reused=arm == "vanilla" and SOURCE == 32,
                        kv_gib_per_rank=KV_GIB, stock_offload_gib=64 if SOURCE == 128 else 0)
         if COMPACT_B128:
@@ -428,7 +450,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 raise ValueError("incomplete KV budget evidence")
             fields = ("kv_budget_bytes", "kv_dtype", "available_blocks", "required_blocks", "group_block_sizes")
             for rank, entry in enumerate(memory):
-                if (any(entry[k] != native["memory"][rank][k] for k in fields)
+                if ((not PERFORMANCE_PAIR and any(entry[k] != native["memory"][rank][k] for k in fields))
                         or entry["kv_budget_bytes"] != KV_GIB << 30
                         or entry["required_blocks"] > entry["available_blocks"]):
                     raise ValueError("four arms must use the same sufficient KV pool")
@@ -438,7 +460,8 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             score = clocks[:, :, :, 19]
             if os.getenv("GLM_GRID_SOURCE"):
                 wb, wa = SLOT_PRICE
-                np.testing.assert_array_equal(score, t + wb * m + wa * a)
+                if not PERFORMANCE_PAIR:
+                    np.testing.assert_array_equal(score, t + wb * m + wa * a)
                 row.update(wb=wb, wa=wa, slack=bm + wb + wa)
             routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
             accepted, offered = (clocks[:, :, :, k] for k in (17, 18))
@@ -469,8 +492,28 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 row["routed_top2_pct"] = 100 * (tied_weight * (routed >= second)).sum(-1).mean()
                 row["routed_slowest_gap_us"] = (tied_weight * gap).sum(-1).mean() / 1000
             row["accept_pct"] = 100 * row["accepted"] / row["offered"] if row["offered"] else None
+        if PERFORMANCE_PAIR:
+            from glm53_launch_compare import phase_summary
+            from glm53_split_index import sample_times
+            phases[arm] = phase_summary(clocks, arm == "eco8")
+            slow = span.argmax(-1)[..., None]
+            phases[arm].update(
+                replay2_rank_timings={layer: sample_times(root / arm / "perfetto", layer, eco=arm == "eco8")
+                                      for layer in LAYERS},
+                slow_rank_dispatch_to_first_pull_us=np.take_along_axis(
+                    clocks[..., 2] - clocks[..., 0], slow, axis=2).mean() / 1000,
+                peak_routed_us=(clocks[..., 7] - clocks[..., 4]).max(-1).mean() / 1000,
+                moe_us_by_50_steps=(span.max(-1) / 1000).reshape(20, 50, 75).mean((1, 2)).tolist())
         summaries.append(row)
+    if PERFORMANCE_PAIR:
+        if tuple(arms) != PAIR_ARMS:
+            raise ValueError("expected the two measured first-L1 arms")
+        (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
     for row in summaries:
+        if PERFORMANCE_PAIR:
+            row["vs_rr_us"] = row["moe_us"] - summaries[0]["moe_us"]
+            row["vs_rr_pct"] = 100 * row["vs_rr_us"] / summaries[0]["moe_us"]
+            continue
         for key, ref in (("vs_native_pct", summaries[0]), ("vs_rr_pct", summaries[1])):
             row[key] = 100 * (row["moe_us"] / ref["moe_us"] - 1)
     if os.getenv("GLM_GRID_SOURCE"):
@@ -495,6 +538,12 @@ if __name__ == "__main__":
         prepare(root, Path(os.environ["GLM_MODEL"]))
     elif args.action == "plan":
         plan(root, args.extra)
+    elif args.action == "report" and PERFORMANCE_PAIR:
+        reduce(root, PAIR_ARMS)
+        from eco_trace import export
+        for arm in PAIR_ARMS:
+            for layer in LAYERS:
+                export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
     elif args.action == "report":
         reduce(root, tuple(SLOT_BUDGETS) if os.getenv("GLM_SLOT_BUDGETS") == "1" else ARMS)
     else:
