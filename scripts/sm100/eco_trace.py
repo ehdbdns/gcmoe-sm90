@@ -64,10 +64,10 @@ def calibration(path, ticks, epoch):
     return timestamp, max(e["dur"] for e in marks) / 2
 
 
-def absolute(rows, rank, stamp, common):
+def absolute(rows, rank, stamp, common, split_index=False):
     starts, finishes, pushes, events = {}, {}, {}, []
     for row in rows.view(np.uint32):
-        lo, hi, kind, cta, warp, seq, slot, m, n, valid, sm, _ = map(int, row)
+        lo, hi, kind, cta, warp, seq, slot, m, n, valid, sm, source_index = map(int, row)
         now = (hi << 32) | lo
         if kind == 12:
             events.append(dict(ph="i", s="t", pid=rank, tid="ready", name="M block ready", ts=stamp(now),
@@ -87,6 +87,8 @@ def absolute(rows, rank, stamp, common):
             name = "pull token"
             lane = f"dispatch CTA {cta} warp {warp}"
             args = dict(slot=slot, m_block=m, source_rank=n, row_in_block=valid)
+            if split_index:
+                args["source_token_topk"] = source_index
             first = kind == 10
         elif 1 <= kind <= 8:
             first = kind <= 4
@@ -172,10 +174,17 @@ def export(folder, prefix):
             span("combine", "combine", clocks[12], finish)
             if eco:
                 span("plan", "ECO plan", clocks[15], clocks[16])
+            if "split_index_ticks" in sample:
+                staged, replica_begin, replica_end = map(int, sample["split_index_ticks"])
+                if not (eco and clocks[0] <= staged <= replica_begin <= replica_end <= finish
+                        and clocks[16] <= replica_begin):
+                    raise ValueError("split source index timestamps do not match the measured call")
+                span("source index", "route count + singleton index push", clocks[0], staged)
+                span("source index", "replica index push", replica_begin, replica_end)
             if "events" in sample:
                 if len(sample["events"]) != clocks[20]:
                     raise ValueError("absolute trace record count mismatch")
-                detail.extend(absolute(sample["events"], rank, stamp, common))
+                detail.extend(absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample))
             ranks.append(dict(**common, slot_counts=counts.tolist(), block_m=bm, active=int((counts > 0).sum()),
                               moe_ns=finish-graph, routed_ns=clocks[7]-clocks[4] if common["tokens"] else 0,
                               price=clocks[19] if eco else None, offered=clocks[18] if eco else None,

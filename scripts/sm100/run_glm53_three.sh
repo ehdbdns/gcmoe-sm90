@@ -45,6 +45,9 @@ echo "67105182741957269ed1f3a321a091ea78a5ee363ba7707eb814baac8048370d  scripts/
 mkdir "$root/upstream"
 tar -xzf scripts/sm100/bruce-af5a7a7.tar.gz -C "$root/upstream"
 (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_eco.patch")
+if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
+  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_split_index.patch")
+fi
 cp -R source/gc_moe/eplb "$root/upstream/gc_moe/"
 cp source/gc_moe/eco/meta_sm{90,100}.py "$root/upstream/gc_moe/eco/"
 blib=$("$base" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
@@ -161,7 +164,10 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ ${GLM_GRID_SOURCE:-} == 32 ]]; then
+if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
+  "$py" scripts/sm100/glm53_split_index.py stage "$root" "$GLM_SPLIT_INDEX_REFERENCE"
+  arms=(eco8)
+elif [[ ${GLM_GRID_SOURCE:-} == 32 ]]; then
   export GLM_RESUME_FROM=${GLM_NATIVE32:?}
   "$py" scripts/sm100/glm53_resume.py "$GLM_RESUME_FROM" "$root" --grid-native32
   arms=(rr eco8 eco12)
@@ -269,7 +275,7 @@ while (( pos < ${#arms[@]} )); do
   arm=${arms[pos]}
   if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then
     extra=$("$py" -c 'import sys; from glm53_matrix import SLOT_BUDGETS; print(SLOT_BUDGETS[sys.argv[1]])' "$arm")
-    if [[ $arm != vanilla ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
+    if [[ $arm != vanilla && -z ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
   fi
   echo "$(date -Is) $arm model weight readahead"
   "$base" - "$GLM_MODEL" <<'WARM'
@@ -355,6 +361,10 @@ WARM
   pos=0
   retry=0
 done
+if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
+  "$py" scripts/sm100/glm53_split_index.py report "$root" "$GLM_SPLIT_INDEX_REFERENCE"
+  exit 0
+fi
 "$py" scripts/sm100/glm53_matrix.py report "$root"
 if [[ ${GLM_REFIT4:-0} == 1 ]]; then
   "$py" scripts/sm100/glm53_price.py new "$root" --output "$root/new-price"

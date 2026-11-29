@@ -72,12 +72,12 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if arms != ["vanilla", "rr", "eco8", "eco12"]:
+        if arms != ["vanilla", "rr", "eco8", "eco12"] and not (arms == ["eco8"] and os.getenv("GLM_SPLIT_INDEX_REFERENCE")):
             raise ValueError("invalid GLM slot-budget schedule")
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)

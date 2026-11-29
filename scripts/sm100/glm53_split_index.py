@@ -1,0 +1,175 @@
+"""Reuse the completed BS128/rank native bank and compare one new ECO8."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import shutil
+
+import numpy as np
+
+from glm53_launch_compare import phase_summary
+from glm53_matrix import LAYERS, reduce
+from glm53_resume import check_separate, file_hash
+
+ARCHIVE = (Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results"
+           / "formal.b128kv-qA0BJQCg")
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def stage(root, source):
+    check_separate(source, root)
+    receipt = load(ARCHIVE / "receipt.json")
+    if receipt["exit_code"] or receipt["complete_arms"] != ["vanilla", "rr", "eco8", "eco12"]:
+        raise ValueError("expected completed four-arm BS128 reference")
+    inventory = {r["path"]: r["sha256"] for r in receipt["files"]}
+    for arm in ("vanilla", "rr", "eco8"):
+        paths = ["result.json", *(f"{p}-rank{r}.npz" for p in ("stats", "measure") for r in range(8))]
+        for item in paths:
+            name = f"{arm}/{item}"
+            if file_hash(source/name) != inventory[name]:
+                raise ValueError(f"historical raw file differs: {name}")
+        if arm != "eco8":
+            (root/arm).symlink_to(source/arm, target_is_directory=True)
+    for extra in (1, 8):
+        name = f"placement-extra{extra}.npy"
+        if file_hash(source/name) != file_hash(ARCHIVE/name):
+            raise ValueError(f"changed historical {name}")
+        shutil.copyfile(source/name, root/name)
+    if file_hash(source/"prompts.json") != load(source/"eco8/result.json")["prompt_sha256"]:
+        raise ValueError("changed historical request bank")
+    for name in ("tokens.json", "prompts.json", "model",
+                 *(f"{p}-reference-{r}.pt" for p in ("stats", "measure") for r in range(8))):
+        (root/name).symlink_to((source/name).resolve(strict=True))
+    for name in ("arch-proof.json", "deepgemm-proof.json"):
+        shutil.copyfile(source/name, root/name)
+
+
+def verify_pulls(events, placement, routes):
+    # Check the index actually dereferenced on the GPU. Counts alone cannot
+    # detect a duplicate source row paired with a missing row of the same expert.
+    pulls = [e["args"] for e in events if e["name"] == "pull token" and e["ph"] == "X"]
+    if len(pulls) != routes.size:
+        raise ValueError("wrong number of sampled pulls")
+    r, i, dest, slot = (np.asarray([v[k] for v in pulls])
+                        for k in ("source_rank", "source_token_topk", "rank", "slot"))
+    per_source = routes.shape[1]
+    if (np.any((r < 0) | (r >= 8) | (i < 0) | (i >= per_source))
+            or np.any((dest < 0) | (dest >= placement.shape[0]) | (slot < 0) | (slot >= placement.shape[1]))
+            or len(np.unique(r * per_source + i)) != routes.size
+            or np.any(placement[dest, slot] != routes[r, i])):
+        raise ValueError("missing, duplicate or misrouted sampled source index")
+    return len(pulls)
+
+
+def sample_times(folder, layer):
+    rows = []
+    for rank in range(8):
+        path = folder / f"step0002-layer{layer:02}-rank{rank}.npz"
+        with np.load(path) as raw:
+            c = raw["clocks"]
+            graph = min(int(c[i]) for i in (0, 1, 15))
+            events = raw["events"].view(np.uint32)
+            ready = events[events[:, 2] == 12]
+            if not len(ready):
+                raise ValueError(f"missing M block ready in {path.name}")
+            ticks = (ready[:, 1].astype(np.uint64) << 32) | ready[:, 0]
+            row = dict(rank=rank, moe_us=(int(c[13])-graph)/1000,
+                       count_exchange_us=(int(c[2])-int(c[0]))/1000,
+                       graph_to_first_ready_us=(int(ticks.min())-graph)/1000,
+                       graph_to_first_routed_us=(int(c[4])-graph)/1000,
+                       graph_to_last_pull_us=(int(c[3])-graph)/1000)
+            if "split_index_ticks" in raw:
+                staged, begin, end = map(int, raw["split_index_ticks"])
+                row.update(dispatch_to_singletons_sent_us=(staged-int(c[0]))/1000,
+                           graph_to_replica_push_begin_us=(begin-graph)/1000,
+                           graph_to_replica_push_end_us=(end-graph)/1000)
+            rows.append(row)
+    return rows
+
+
+def report(root, source):
+    rows = reduce(root, ("vanilla", "rr", "eco8"), "reference-main.csv")
+    candidate = rows[-1]
+    with (root/"main.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=candidate)
+        writer.writeheader()
+        writer.writerow(candidate)
+    old, new = (load(p/"eco8/result.json") for p in (source, root))
+    if any(w["boundary"] != {"kv_mode": "in_process"} for d in (old, new)
+           for p in ("stats", "measure") for w in d[p]):
+        raise ValueError("expected the same resident KV mode")
+    setup_keys = ("gpu", "roles", "block_m", "dispatch_sms", "compute_sms", "slots", "trace_level", "eco_unit")
+    if any(a[k] != b[k] for a, b in zip(old["setup"], new["setup"], strict=True) for k in setup_keys):
+        raise ValueError("live ECO8 configurations differ")
+    mismatch = []
+    for phase in ("stats", "measure"):
+        for r in range(8):
+            name = f"eco8/{phase}-rank{r}.npz"
+            with np.load(source/name) as a, np.load(root/name) as b:
+                for key in ("counts", "native"):
+                    if not np.array_equal(a[key], b[key]):
+                        mismatch.append(f"{name}: {key}")
+                if not np.array_equal(a["clocks"][..., 17:20], b["clocks"][..., 17:20]):
+                    mismatch.append(f"{name}: auction or price")
+    comparison = {}
+    for label, folder, arm in (("rr", source, "rr"), ("before", source, "eco8"), ("after", root, "eco8")):
+        clocks = []
+        for r in range(8):
+            with np.load(folder/arm/f"measure-rank{r}.npz") as z:
+                clocks.append(z["clocks"])
+        c = np.stack(clocks, axis=2)
+        phases = phase_summary(c, arm == "eco8")
+        start = np.minimum(c[..., 0], c[..., 1])
+        if arm == "eco8":
+            start = np.minimum(start, c[..., 15])
+        slow = (c[..., 13]-start).argmax(-1)[..., None]
+        phases["slow_rank_dispatch_to_first_pull_us"] = np.take_along_axis(c[..., 2]-c[..., 0], slow, 2).mean()/1000
+        graph = (c[..., 13] - start).max(2) / 1000
+        phases["moe_us_by_50_steps"] = graph.reshape(20, 50, 75).mean((1, 2)).tolist()
+        comparison[label] = phases
+    if not np.isclose(candidate["moe_us"], comparison["after"]["moe_us"]):
+        raise ValueError("split comparison disagrees with main table")
+    comparison["after_minus_before_us"] = {
+        k: comparison["after"][k] - comparison["before"][k]
+        for k in ("moe_us", "slow_rank_dispatch_to_first_pull_us", "slow_rank_to_routed_us",
+                  "slow_rank_routed_us", "slow_rank_tail_us")
+    }
+    comparison["after_minus_before_moe_pct"] = 100 * (comparison["after"]["moe_us"] /
+                                                       comparison["before"]["moe_us"] - 1)
+    comparison["sampled_rank_timings"] = {
+        layer: {label: sample_times(folder / "eco8/perfetto", layer)
+                for label, folder in (("before", source), ("after", root))}
+        for layer in LAYERS
+    }
+    import torch
+    samples = {layer: [] for layer in LAYERS}
+    for rank in range(8):
+        ids, _ = torch.load(root/f"measure-reference-{rank}.pt", map_location="cpu",
+                            mmap=True, weights_only=True)
+        for layer in LAYERS:
+            samples[layer].append(ids[1, layer-3].flatten().numpy().copy())
+    placement = np.load(root/"placement-extra8.npy").reshape(75, 8, 40)
+    verified = {}
+    for layer in LAYERS:
+        stem = root/"eco8/perfetto"/f"step0002-layer{layer:02}"
+        ev = load(Path(str(stem)+".perfetto.json"))["traceEvents"]
+        if {e["pid"] for e in ev if e["name"] == "replica index push"} != set(range(8)):
+            raise ValueError("missing split sender evidence")
+        absolute = load(Path(str(stem)+".absolute.perfetto.json"))["traceEvents"]
+        verified[layer] = verify_pulls(absolute, placement[layer-3], np.stack(samples[layer]))
+    comparison["sampled_source_indices_verified"] = verified
+    comparison["reference_native_match"] = bool(candidate["full_native_match"])
+    comparison["workload_differences"] = mismatch
+    (root/"split-comparison.json").write_text(json.dumps(comparison, indent=2)+"\n")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("stage", "report"))
+    p.add_argument("root", type=Path)
+    p.add_argument("source", type=Path)
+    args = p.parse_args()
+    (stage if args.action == "stage" else report)(args.root.resolve(), args.source.resolve())

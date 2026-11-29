@@ -4,7 +4,13 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --split-index ]]; then
+  [[ $# == 3 ]] || exit 2
+  GLM_SPLIT_INDEX_REFERENCE=$(realpath -e "$3")
+  export GLM_SPLIT_INDEX_REFERENCE
+  set -- "$1" --compact-b128
+fi
 if [[ ${2:-} == --compact-b128 ]]; then
   [[ $# == 2 ]] || exit 2
   export GLM_COMPACT_B128=1 GLM_GRID_SOURCE=128 GLM_SLOT_BUDGETS=1 GLM_REFIT4=1
@@ -37,7 +43,7 @@ if [[ $# == 3 && ( $2 == --resume || $2 == --eco-only ) ]]; then
 elif [[ $# == 1 ]]; then
   unset GLM_RESUME_FROM
 else
-  echo "usage: glm53_execute.sh NEW_JOB [--compact-b128 | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
+  echo "usage: glm53_execute.sh NEW_JOB [--compact-b128 | --split-index BS128_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
 fi
 results="$job/results"
 dest="$job/receipt/$(basename "$job")"
@@ -47,6 +53,7 @@ if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
   echo "$GLM_GRID_SOURCE" > "$results/streams-per-rank"
 fi
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then echo '["vanilla","rr","eco8","eco12"]' > "$results/scheduled-arms.json"; fi
+if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then echo '["eco8"]' > "$results/scheduled-arms.json"; fi
 # Serialize this task even while preparing on CPU, including across login accounts.
 lock=/tmp/gcmoe-glm53-bs256-execution.lock
 if [[ ! -e $lock ]]; then (umask 022; set -C; : > "$lock") 2>/dev/null || test -e "$lock"; fi
