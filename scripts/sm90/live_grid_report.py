@@ -13,13 +13,16 @@ from source_batch import SLOT_BUDGETS
 
 SIZES = (32, 64, 128, 256, 512)
 SLOTS = {"vanilla": 0, "rr": 1, "eco": 8}
+LIVE_SLOT_BUDGETS = {**SLOT_BUDGETS, "rr8": 8}
 
 
 def summarize(directory):
     run = json.loads((directory/"run.json").read_text())
     size, arm = run["bs_per_rank"], run["arm"]
     variant = run.get("variant", arm)
-    extra = SLOT_BUDGETS[variant] if "variant" in run else SLOTS[arm]
+    if variant == "rr8" and arm != "rr":
+        raise ValueError("EPLB8 must execute round-robin routing")
+    extra = LIVE_SLOT_BUDGETS[variant] if "variant" in run else SLOTS[arm]
     batch, m = 8 * size, routed_m(size)
     for r, setup in enumerate(sorted(run["setup"], key=lambda s: s["rank"])):
         geo = setup["geometry"]

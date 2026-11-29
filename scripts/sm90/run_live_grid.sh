@@ -6,10 +6,18 @@ arms=(vanilla rr eco)
 peak_study=0
 second_study=0
 live24=0
-if [[ $# == 3 && $2 == --live24 && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
+five_arms=0
+rr8_only=0
+control_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
   sizes=("$3")
   arms=(vanilla rr eco8 eco12)
   live24=1
+  if [[ $2 != --live24 ]]; then
+    five_arms=1
+    arms=(vanilla rr rr8 eco8 eco12)
+    if [[ $2 == --rr8-only ]]; then rr8_only=1; arms=(rr8); fi
+  fi
 elif [[ $# == 3 && $2 == --peak-study && $3 =~ ^(128|256)$ ]]; then
   sizes=("$3")
   arms=(rr eco eco_peak)
@@ -20,11 +28,14 @@ elif [[ $# == 2 && $2 == --second-peak ]]; then
   peak_study=1
   second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --live24 BS]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --live24|--live30|--rr8-only BS]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
-exec 8>"$job/live-grid.lock"
+# The supplement owns only rr8 and starts after the old four-arm receipt for this BS.
+grid_lock=live-grid
+if (( rr8_only )); then grid_lock=rr8-grid; fi
+exec 8>"$job/$grid_lock.lock"
 flock -n 8 || { echo 'another launcher is using this job'; exit 2; }
 stamp="live15-peak2"
 if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
@@ -67,7 +78,7 @@ export GC_MOE_LONG_COST=1 GC_MOE_STEP_PROFILE=1 GC_MOE_ECO_TRACE=1 GC_MOE_PULL_T
 export GC_MOE_IR_STEP=0 GC_MOE_LAYERS=40 GC_MOE_NO_PREFETCH=1 GC_MEASURE_LOAD=0
 if (( live24 )); then export SM90_LIVE_24=1 GC_MOE_SM90_SHARED_DISPATCH_PLAN=1; fi
 py="$GC_ENV/bin/python"
-report=scripts/sm90/live_grid_report.py
+report="$control_dir/live_grid_report.py"
 exec 9>/home/admin/workspace/aop_lab/app_source/sm90_persist_20261123/h20-eight.lock
 # This task targets the existing eight-H20 node; honor the scheduler mask as-is.
 inventory=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader)
@@ -101,6 +112,7 @@ for size in "${sizes[@]}"; do
   export GC_MOE_CAPACITY=$MAX_BATCHED GC_MOE_BOUND=$MAX_BATCHED
   for variant in "${arms[@]}"; do
     arm=$variant
+    if [[ $variant == rr8 ]]; then arm=rr; fi
     export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=0 GC_MOE_SM90_READY_CLOCKS=$((peak_study || live24))
     # The live ECO arm uses two peak moves. The study's ECO and eco_peak
     # controls explicitly select zero and one move, respectively.
@@ -126,11 +138,12 @@ for size in "${sizes[@]}"; do
       export GC_MOE_EPLB_EXTRA_PER_RANK=0 GC_MOE_SM90_TAIL_L1=0
       if [[ $arm != vanilla ]]; then export GC_MOE_EPLB=1 GC_MOE_EPLB_NO_REARRANGE=0 GC_MOE_EPLB_EXTRA_PER_RANK=1; fi
       if [[ $arm == eco ]]; then export GC_MOE_ECO=1 GC_MOE_EPLB_EXTRA_PER_RANK=8 GC_MOE_SM90_TAIL_L1=1; fi
+      if [[ $variant == rr8 ]]; then export GC_MOE_EPLB_EXTRA_PER_RANK=8; fi
       if [[ $variant == eco12 ]]; then export GC_MOE_EPLB_EXTRA_PER_RANK=12; fi
       attempt=$(mktemp -d "$dst/attempt-XXXXXXXX")
       ln -sfn "$(basename "$attempt")" "$dst/last-attempt"
       acquire
-      echo "$(date -Is) starting BS$size/rank $arm on eight idle H20s"
+      echo "$(date -Is) starting BS$size/rank $variant on eight idle H20s"
       rc=0
       if (( live24 )); then
         # vLLM may leave workers after a CUDA OOM. Isolate this attempt so
@@ -171,7 +184,9 @@ for size in "${sizes[@]}"; do
   done
 done
 if (( live24 )); then
-  CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_bs_receipt.py "$job" "${sizes[0]}"
+  receipt_args=()
+  if (( five_arms )); then receipt_args+=(--include-rr8); fi
+  CUDA_VISIBLE_DEVICES="" "$py" "$control_dir/live_bs_receipt.py" "$job" "${sizes[0]}" "${receipt_args[@]}"
 elif (( second_study )); then
   CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --second-peak
 elif (( peak_study )); then

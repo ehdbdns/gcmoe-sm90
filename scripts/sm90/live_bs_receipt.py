@@ -8,7 +8,7 @@ import shutil
 
 import numpy as np
 
-from live_grid_report import SLOT_BUDGETS
+from live_grid_report import LIVE_SLOT_BUDGETS
 
 
 def longest_gap(spans, pull_end):
@@ -70,13 +70,14 @@ def sample(directory, run):
     return dict(**info, ranks=result)
 
 
-def receipt(job, size):
+def receipt(job, size, include_rr8=False):
     dest = job / "receipts" / f"bs{size}"
     dest.mkdir(parents=True, exist_ok=True)
     for name in ("measurement.sha", "hardware.csv"):
         shutil.copyfile(job / name, dest / name)
     outcomes, rows = [], []
-    for arm in SLOT_BUDGETS:
+    arms = ("vanilla", "rr", "rr8", "eco8", "eco12") if include_rr8 else ("vanilla", "rr", "eco8", "eco12")
+    for arm in arms:
         src = job / f"bs{size}" / arm
         out = dest / arm
         out.mkdir(exist_ok=True)
@@ -88,7 +89,7 @@ def receipt(job, size):
             for name in ("row.json", "run.json"):
                 shutil.copyfile(src / name, out / name)
             row = json.loads((out / "row.json").read_text())
-            if (row["bs_per_rank"], row["arm"], row["extra_slots"]) != (size, arm, SLOT_BUDGETS[arm]):
+            if (row["bs_per_rank"], row["arm"], row["extra_slots"]) != (size, arm, LIVE_SLOT_BUDGETS[arm]):
                 raise ValueError(f"row identity mismatch in {src}")
             rows.append(row)
             item.update(status="OK", attempt=str((src / "finished").resolve()))
@@ -119,27 +120,39 @@ def receipt(job, size):
             (out / "failure.txt").write_text(f"exit={rc.read_text().strip() if rc.is_file() else 'unknown'}\n" + error)
         outcomes.append(item)
     refs = {r["arm"]: r["moe_us"] for r in rows}
+    references = [("vs_native_pct", "vanilla"), ("vs_rr_pct", "rr")]
+    if include_rr8:
+        references.append(("vs_rr8_pct", "rr8"))
     for r in rows:
-        for dest_col, ref in (("vs_native_pct", "vanilla"), ("vs_rr_pct", "rr")):
+        for dest_col, ref in references:
             r[dest_col] = 100*(r["moe_us"]/refs[ref]-1) if ref in refs else None
     with (dest / "main_table.csv").open("w", newline="") as f:
         if rows:
             writer = csv.DictWriter(f, fieldnames=rows[0])
             writer.writeheader()
             writer.writerows(rows)
-    (dest / "status.json").write_text(json.dumps(outcomes, indent=2) + "\n")
+    rr8_header = " 相对 EPLB8 |" if include_rr8 else ""
+    rr8_rule = "---:|" if include_rr8 else ""
     lines = [f"# SM90 H20 EP8 · BS{size}/rank · {size*8} 个独立流", "",
              f"测量版本 `{(dest/'measurement.sha').read_text().strip()}`。完整主表见同目录 main_table.csv。", "",
-             "| 臂 | 状态 | MoE µs/层 | 相对 EPLB | 层 8 诊断 | 有单 CTA ≥10 µs 空挡的 rank 数 | 全 CTA 同时空闲最长 µs |",
-             "|---|---|---:|---:|---|---:|---:|"]
+             f"| 臂 | 状态 | MoE µs/层 | 相对 EPLB1 |{rr8_header} 层 8 诊断 | 有单 CTA ≥10 µs 空挡的 rank 数 | 全 CTA 同时空闲最长 µs |",
+             f"|---|---|---:|---:|{rr8_rule}---|---:|---:|"]
     for item in outcomes:
         row = next((r for r in rows if r["arm"] == item["arm"]), None)
         moe = f'{row["moe_us"]:.3f}' if row else "—"
         rel = f'{row["vs_rr_pct"]:+.2f}%' if row and row["vs_rr_pct"] is not None else "—"
+        rr8_cell = ""
+        if include_rr8:
+            value = row.get("vs_rr8_pct") if row else None
+            rr8_cell = f" {value:+.2f}% |" if value is not None else " — |"
         idle = f'{item["max_all_ctas_idle_us"]:.3f}' if item.get("sample") == "OK" else "—"
         affected = item.get("ranks_with_cta_gap_ge10us", "—")
-        lines.append(f'| {item["arm"]} | {item["status"]} | {moe} | {rel} | {item.get("sample", "—")} | {affected} | {idle} |')
+        lines.append(f'| {item["arm"]} | {item["status"]} | {moe} | {rel} |{rr8_cell} {item.get("sample", "—")} | {affected} | {idle} |')
     (dest / "README.md").write_text("\n".join(lines) + "\n")
+    status = dest / "status.json"
+    tmp = status.with_suffix(".tmp")
+    tmp.write_text(json.dumps(outcomes, indent=2) + "\n")
+    tmp.replace(status)
     print("\n".join(lines))
 
 
@@ -147,5 +160,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("job", type=Path)
     parser.add_argument("size", type=int)
+    parser.add_argument("--include-rr8", action="store_true")
     args = parser.parse_args()
-    receipt(args.job, args.size)
+    receipt(args.job, args.size, args.include_rr8)
