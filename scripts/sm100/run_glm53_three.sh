@@ -55,7 +55,12 @@ apply_gc_patch() {
   (cd "$1" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_$2.patch")
 }
 apply_gc_patch "$root/eco-upstream" split_index
-if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+performance_pair=0
+if [[ ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
+if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then
+  cp -R "$root/eco-upstream" "$root/dispatch-upstream"
+  apply_gc_patch "$root/dispatch-upstream" dispatch_counts
+elif [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
   for patch in split_index singleton_counts slot_totals rr_first_l1; do
     apply_gc_patch "$root/upstream" "$patch"
   done
@@ -178,9 +183,10 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+if [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(rr eco8)
+  if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then arms=(eco8 eco8_dispatch); fi
 elif [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py stage "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(eco8)
@@ -242,7 +248,7 @@ print(",".join(native))
 GPU_ORDER
   )
 fi
-if [[ ${GLM_REFIT4:-0} == 1 && ${GLM_FIRST_L1_PAIR:-0} != 1 ]]; then
+if [[ ${GLM_REFIT4:-0} == 1 && $performance_pair != 1 ]]; then
   if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
     reference="$repo/docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
   else
@@ -323,6 +329,7 @@ WARM
   log="$root/$arm-extra$extra-try$retry.log"
   arm_upstream="$root/upstream"
   if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
+  if [[ $arm == eco8_dispatch ]]; then arm_upstream="$root/dispatch-upstream"; fi
   PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
     "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
   export CUDA_VISIBLE_DEVICES=''
@@ -381,7 +388,7 @@ WARM
   pos=0
   retry=0
 done
-if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+if [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_matrix.py report "$root"
   exit 0
 fi

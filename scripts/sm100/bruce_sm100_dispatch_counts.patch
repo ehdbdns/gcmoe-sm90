@@ -1,0 +1,235 @@
+diff --git a/gc_moe/eco/eco_unit_kernel.cu b/gc_moe/eco/eco_unit_kernel.cu
+index 9e18581..6f64813 100644
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -48,7 +48,6 @@ __device__ __forceinline__ uint32_t plan_sync_count(const bool& pred) {
+ __device__ __forceinline__ void helper_sync() { __syncwarp(); asm volatile("bar.sync 2, 480;" ::: "memory"); }
+ __device__ __forceinline__ void index_sync() { __syncwarp(); asm volatile("bar.sync 3, 64;" ::: "memory"); }
+ __device__ __forceinline__ void stage_sync() { __syncwarp(); asm volatile("bar.sync 4, 96;" ::: "memory"); }
+-__device__ __forceinline__ void rows_sync() { __syncwarp(); asm volatile("bar.sync 5, 544;" ::: "memory"); }
+ __device__ __forceinline__ void st_release_gpu(uint32_t* ptr, const uint32_t& value) {
+     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+ }
+@@ -82,7 +81,6 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+                 uint32_t rank, uint32_t num_tokens) {
+     // Count gathering
+     __shared__ alignas(16) uint16_t counts[kE];
+-    __shared__ alignas(16) uint32_t route_count[kE];
+     __shared__ alignas(16) uint32_t sums[kE];   // global per-expert totals (count scan; separate so polling can start while other threads still write rows)
+     // Static tables: active copies expert-major ascending in `cslot`; per slot: logical expert, active copy count of
+     // its expert (0: passive), start of its expert's list; replicated experts split into small (<= 4 copies) / big
+@@ -137,26 +135,6 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     const auto* routes = reinterpret_cast<const int64_t*>(buffer + OFF_TOPK);
+     const uint32_t num_routes = num_tokens * ECO_TOPK;
+ 
+-    if (warp >= kFirstIndexWarp) {
+-        // The count rows go out FIRST on the two index warps: route_count[] is ready a few us in, and rows sent
+-        // this early drain ahead of the dispatch role's routing flood instead of queueing behind a ~10us staging
+-        // phase; their posted remote stores' fabric drain then stalls only these warps' LSU path.
+-        rows_sync();   // route_count[] complete (helpers arrive once counting is done)
+-        if (stats != nullptr and lane == 0)
+-            stats[kP / kR + 44 + warp] = 21;
+-        constexpr uint32_t kVectors = kE / 8;
+-        const uint32_t tag = (epoch / 2) % 3 + 1, tag2 = (tag << 14) | (tag << 30);
+-        const auto pack = [&](const uint32_t& e) { return tag2 | route_count[e] | (route_count[e + 1] << 16); };
+-        const uint32_t iw = tid - kFirstIndexWarp * 32;
+-        for (uint32_t v = iw; v < kR * kVectors; v += 64) {
+-            const uint32_t peer = v / kVectors, first = (v % kVectors) * 8;
+-            *reinterpret_cast<uint4*>(peers[peer] + OFF_ECO_COUNTS + ((gen * kR + rank) * kP + first) * 2) =
+-                make_uint4(pack(first), pack(first + 2), pack(first + 4), pack(first + 6));
+-        }
+-        if (tid == kFirstIndexWarp * 32)
+-            milestone(17);
+-    }
+-
+     // ---- static tables and the warm start (warp 0 + index warps, while the counts warps gather) ----------------
+     if (warp == 0 or warp >= kFirstIndexWarp) {
+         const uint32_t sid = warp == 0 ? tid : 32 + tid - kPlanThreads;
+@@ -300,23 +278,12 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+         return;   // the remaining named barriers use the 512 planning threads
+ 
+     if (warp >= 1) {
+-        // ---- counts (warps 1..15): this rank's row into every peer, then every source's row summed ------------
++        // Dispatch publishes every tagged row. Plan only reads them for the auction.
+         constexpr uint32_t kVectors = kE / 8;
+         const uint32_t helper = tid - 32;
+         for (uint32_t e = helper; e < kE; e += kHelpers)
+-            route_count[e] = sums[e] = 0;
+-        helper_sync();
+-        for (uint32_t i = helper; i < num_routes; i += kHelpers) {
+-            const auto e = static_cast<uint64_t>(__ldg(routes + i));
+-            if (e < kE)
+-                atomicAdd(route_count + e, 1u);
+-        }
++            sums[e] = 0;
+         helper_sync();
+-        if (stats != nullptr and lane == 0)
+-            stats[kP / kR + 44 + warp] = 10;
+-        rows_sync();   // hand route_count[] to the index warps; they issue this rank's remote row stores
+-        if (stats != nullptr and lane == 0)
+-            stats[kP / kR + 44 + warp] = 11;
+         if (helper == 0)
+             milestone(16);
+         // Entries `(tag << 14) | count`, eight per 16-byte store
+@@ -381,30 +348,9 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+         helper_sync();
+         for (uint32_t e = helper; e < kE; e += kHelpers)
+             counts[e] = static_cast<uint16_t>(sums[e]);
+-        // This rank's single-copy slot totals for the compute role (its scheduler starts on them before the rank
+-        // barrier, like plain GC's receive counts)
+-        helper_sync();
+-        constexpr uint32_t kLocal = kP / kR;
+-        const uint32_t num_fixed = static_cast<uint32_t>(online_meta.get_num_fixed(rank));
+-        for (uint32_t j = helper; j < num_fixed; j += kHelpers)
+-            signals[OFF_ECO_SLOT_COUNT / 4 + j] = counts[online_meta.get_phy2log(rank * kLocal + j)];
+-        if (helper == 0)
+-            signals[OFF_ECO_NUM_FIXED / 4] = num_fixed;
+-        helper_sync();
+-        if (helper == 0)
+-            milestone(19);
+     }
+ 
+-    // ---- plan (warps 0..15) ------------------------------------------------------------------------------------
+-    plan_sync();
+-    if (tid == 0) {
+-        // COUNTS_READY published by tid0 (no remote stores of its own): bar.sync makes the helpers' local signal
+-        // writes CTA-visible and this fence then orders them device-wide; helper0's remote row stores stay out of
+-        // the ordering so the release no longer waits for them to drain through the routing flood.
+-        __threadfence();
+-        st_release_gpu(signals + OFF_ECO_COUNTS_READY / 4, epoch + 1);
+-        trace_point(buffer, 4);
+-    }
++    plan_sync();  // publish counts and staged metadata to the auction warps
+     const bool warm = s_warm != 0;
+     const int NS = s_ns, NB = s_nb;
+     // Single-copy slots whole (their units too); passive slots empty
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 70462d2..0f0a64b 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -79,6 +79,7 @@ from ..ptx.ld_st import (
+     st_global_u32x4,
+     st_global_u64,
+     st_release_gpu_u64,
++    st_release_u32,
+     st_release_sys_u64,
+     st_shared_u32x4,
+     stmatrix_bf16x8_trans,
+@@ -561,10 +562,37 @@ class GCMoERoleKernel:
+             else:
+                 st_global_u32(ptr, elapsed)
+ 
++    @cute.jit
++    def _publish_dispatch_counts(self, signals, peer_ptrs, send_ptr, rank, epoch, tid):
++        # One dispatch CTA fans out the histogram. Each lane packs eight bins
++        # only after every dispatch CTA has contributed, including zero counts.
++        vectors = self.route_experts // 8
++        tag = (epoch // Uint32(2)) % Uint32(3) + Uint32(1)
++        tag_pair = (tag << Uint32(14)) | (tag << Uint32(30))
++        for item in cutlass.range(tid, Uint32(self.num_ranks * vectors), self.dispatch_warps * 32):
++            peer = Uint32(item) // Uint32(vectors)
++            first = (Uint32(item) % Uint32(vectors)) * Uint32(8)
++            words = cute.make_rmem_tensor((4,), Uint32)
++            for j in cutlass.range_constexpr(4):
++                pair = tag_pair
++                for half in cutlass.range_constexpr(2):
++                    counter = send_ptr + (first + Uint32(2 * j + half)) * Uint32(2)
++                    value = ld_volatile_u64(counter)
++                    while Uint32(value >> Uint64(32)) != Uint32(self.dispatch_sms):
++                        value = ld_volatile_u64(counter)
++                    pair = pair | (Uint32(value) << Uint32(16 * half))
++                words[j] = pair
++            base = mapped_peer_base(peer_ptrs, peer, self.num_ranks)
++            element = (((epoch & Uint32(1)) * Uint32(self.num_ranks) + rank) *
++                       Uint32(self.local_experts * self.num_ranks) + first)
++            dst = cute.make_ptr(Uint32, base + Uint64(self.eco_counts_bytes) + Uint64(element) * Uint64(2),
++                                cute.AddressSpace.gmem, assumed_align=16)
++            st_global_u32x4(dst, words[0], words[1], words[2], words[3])
++
+     @cute.jit
+     def _eco_table_count(self, signals: cute.Tensor, gen: Uint32, source: Uint32,
+                          expert: Uint32, tag: Uint32) -> Uint32:
+-        """ECO count table entry [gen][source][expert]: u16 `(tag << 14) | count` stored by the source's plan CTA,
++        """ECO count table entry [gen][source][expert]: u16 `(tag << 14) | count` stored by the source's dispatch CTA,
+         polled until it carries this call's tag (row stride: the physical slot count)"""
+         element = (gen * Uint32(self.num_ranks) + source) * Uint32(self.num_ranks * self.local_experts) + expert
+         ptr = signals.iterator + self.eco_counts_bytes // 4 + element // Uint32(2)
+@@ -1008,6 +1036,13 @@ class GCMoERoleKernel:
+                     (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx]))
+                 expert_token_count[expert_idx] = Uint32(old_send)
+             cute.arch.sync_threads()
++            if cutlass.const_expr(self.eco):
++                if block == self.dispatch_sms - 1:
++                    self._publish_dispatch_counts(signals, peer_ptrs, send_ptr, rank_idx, parity, Uint32(tid))
++                    cute.arch.sync_threads()
++                    if cutlass.const_expr(self.trace_capacity > 0):
++                        if tid == 0:
++                            self._event(signals, read_globaltimer(), 18, block, physical_warp, 0, 0, 0, 0, 0)
+             route_base = Uint32((block * self.dispatch_warps + physical_warp) *
+                                 tokens_per_warp)
+             for route_iter in cutlass.range(
+@@ -1058,7 +1093,7 @@ class GCMoERoleKernel:
+                     if cutlass.const_expr(self.trace_offset != 0):
+                         st_global_u64(signals.iterator + self.trace_offset // 4 + 21 * 2, read_globaltimer())
+                     st_release_gpu_u64(signals.iterator + self.index_staged // 4, Uint64(epoch) + Uint64(1))
+-                # The existing peer join now orders only singleton index writes.
++                # The peer join orders singleton index writes and the tagged count rows.
+                 if block == 0 and tid < self.num_ranks:
+                     dst_base = mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks)
+                     ready = cute.make_ptr(Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
+@@ -1066,6 +1101,28 @@ class GCMoERoleKernel:
+                                           cute.AddressSpace.gmem, assumed_align=8)
+                     fence_acq_rel_sys()
+                     atom_sys_add_u64(ready, Uint64(1))
++                # Gather fixed-slot totals while the peer join is in flight.
++                # Each tagged entry is polled independently of the plan CTA.
++                if block == 0:
++                    fixed = Uint32(tensor_maps[self.eco_num_fixed_words + rank_idx])
++                    tag = (parity // Uint32(2)) % Uint32(3) + Uint32(1)
++                    for j in cutlass.range(Uint32(tid), fixed, self.dispatch_warps * 32):
++                        logical = Uint32(phy2log_smem[Uint32(j)])
++                        total = Uint32(0)
++                        for src in cutlass.range_constexpr(self.num_ranks):
++                            total += self._eco_table_count(signals, gen, Uint32(src), logical, tag)
++                        signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_slot_count']) // 4 + Uint32(j)] = total
++                    if tid == 0:
++                        signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_num_fixed']) // 4] = fixed
++                    cute.arch.sync_threads()
++                    if tid == 0:
++                        ready_ptr = signals.iterator + (self.eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) // 4
++                        if cutlass.const_expr(self.trace_capacity > 0):
++                            ready_tick = read_globaltimer()
++                        st_release_u32(ready_ptr, parity + Uint32(1), False)
++                        self._eco_trace(signals, 4, 0)
++                        if cutlass.const_expr(self.trace_capacity > 0):
++                            self._event(signals, ready_tick, 19, block, physical_warp, 0, 0, 0, 0, 0)
+                 if lane == 0:
+                     while ld_acquire_sys_u64(recv_ptr) != Uint64(self.num_ranks):
+                         pass
+@@ -1130,7 +1187,7 @@ class GCMoERoleKernel:
+                 eco_epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)
+                 eco_num_fixed = Uint32(tensor_maps[self.eco_num_fixed_words + rank_idx])
+                 eco_tag = (eco_epoch // Uint32(2)) % Uint32(3) + Uint32(1)
+-                # Single-copy slot totals: the plan CTA's sums of every source's row, released with eco_counts_ready
++                # Dispatch CTA 0 releases fixed totals. Replica quotas have a separate plan-ready flag.
+                 if lane == Uint32(0):
+                     while ld_acquire_gpu_u32(signals.iterator + (self.eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) //
+                                              4) != eco_epoch + Uint32(1):
+diff --git a/gc_moe/runtime/gc_moe.py b/gc_moe/runtime/gc_moe.py
+index 2f27e0b..76a7fd7 100644
+--- a/gc_moe/runtime/gc_moe.py
++++ b/gc_moe/runtime/gc_moe.py
+@@ -217,10 +217,11 @@ class _ChildGraph:
+         self.executable = None
+         self.kernels = []
+         self.arguments = tuple(arguments)
+-        # Compute begins with shared-expert work. Insert that root first when
+-        # requested. Dispatch and plan remain independently runnable roots.
++        # Insert dispatch first for ECO. Compute and plan are independent roots.
+         role_context = {1: 0, 2: 1, 3: 1, 4: 1, 5: 1}
+         roles_order = (2, 1, 4, 5, 3) if shared_first else (4, 1, 2, 5, 3)
++        if 4 in roles:
++            roles_order = (1, 2, 4, 5, 3)
+         order = [roles.index(role) for role in roles_order if role in roles]
+         try:
+             self.graph = _ok(cu.cuGraphCreate(0))

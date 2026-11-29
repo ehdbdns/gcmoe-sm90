@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import SOURCE, BS
+from glm53_matrix import BS, PERFORMANCE_PAIR, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -18,7 +18,6 @@ MODEL = Path(os.environ["GLM_MODEL"])
 LAYERS = tuple(range(3, 78))
 SAMPLE = (8, 20, 32)
 STEPS = 1000
-PERFORMANCE_PAIR = os.getenv("GLM_FIRST_L1_PAIR") == "1"
 STATE = None
 
 

@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GLM_DISPATCH_PAIR GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --dispatch-counts-pair ]]; then
+  [[ $# == 3 ]] || { echo "expected --dispatch-counts-pair previous-inputs" >&2; exit 2; }
+  export GLM_DISPATCH_PAIR=1
+  set -- "$1" --split-index "$3"
+fi
 if [[ ${2:-} == --first-l1-pair ]]; then
   [[ $# == 3 ]] || { echo "expected --first-l1-pair previous-inputs" >&2; exit 2; }
   export GLM_FIRST_L1_PAIR=1
@@ -58,7 +63,7 @@ if [[ $# == 3 && ( $2 == --resume || $2 == --eco-only ) ]]; then
 elif [[ $# == 1 ]]; then
   unset GLM_RESUME_FROM
 else
-  echo "usage: glm53_execute.sh NEW_JOB [--first-l1-pair INPUTS | --compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --slot-totals SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
+  echo "usage: glm53_execute.sh NEW_JOB [--dispatch-counts-pair INPUTS | --first-l1-pair INPUTS | --compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --slot-totals SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
 fi
 results="$job/results"
 dest="$job/receipt/$(basename "$job")"
@@ -68,7 +73,9 @@ if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
   echo "$GLM_GRID_SOURCE" > "$results/streams-per-rank"
 fi
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then echo '["vanilla","rr","eco8","eco12"]' > "$results/scheduled-arms.json"; fi
-if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then
+  echo '["eco8","eco8_dispatch"]' > "$results/scheduled-arms.json"
+elif [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
   echo '["rr","eco8"]' > "$results/scheduled-arms.json"
 elif [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then echo '["eco8"]' > "$results/scheduled-arms.json"; fi
 # Serialize this task even while preparing on CPU, including across login accounts.

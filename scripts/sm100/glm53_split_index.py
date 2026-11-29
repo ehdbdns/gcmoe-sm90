@@ -56,7 +56,9 @@ def stage(root, source):
 
 def pair_inputs(root, source):
     check_separate(source, root)
-    names = ["model", "prompts.json", "tokens.json", "placement-extra1.npy", "placement-extra8.npy"]
+    names = ["model", "prompts.json", "tokens.json", "placement-extra8.npy"]
+    if os.getenv("GLM_DISPATCH_PAIR") != "1":
+        names.append("placement-extra1.npy")
     names.extend(f"{phase}-reference-{rank}.pt" for phase in ("stats", "measure") for rank in range(8))
     for name in names:
         (root / name).symlink_to((source / name).resolve(strict=True))
@@ -77,6 +79,27 @@ def verify_pulls(events, placement, routes):
             or np.any(placement[dest, slot] != routes[r, i])):
         raise ValueError("missing, duplicate or misrouted sampled source index")
     return len(pulls)
+
+
+def check_dispatch_pair_samples(root, arms, layers):
+    """Validate only the source indices actually read in the six captured calls."""
+    import torch
+
+    sample_ids = {layer: [] for layer in layers}
+    for rank in range(8):
+        ids, _ = torch.load(root / f"measure-reference-{rank}.pt", weights_only=True,
+                            mmap=True, map_location="cpu")
+        for layer in layers:
+            sample_ids[layer].append(ids[1, layer - 3].flatten().numpy().copy())
+    placement = np.load(root / "placement-extra8.npy").reshape(75, 8, 40)
+    checked = {}
+    for arm in arms:
+        checked[arm] = {}
+        for layer in layers:
+            path = root / arm / "perfetto" / f"step0002-layer{layer:02}.absolute.perfetto.json"
+            checked[arm][layer] = verify_pulls(load(path)["traceEvents"], placement[layer - 3],
+                                               np.stack(sample_ids[layer]))
+    (root / "sampled-pulls.json").write_text(json.dumps(checked, indent=2) + "\n")
 
 
 def verify_slot_totals(events, placement, routes, ranks):
@@ -124,7 +147,7 @@ def verify_slot_totals(events, placement, routes, ranks):
     return {"singleton_slots": len(expected), "two_cta_tiles": checked}
 
 
-def sample_times(folder, layer, *, eco=True):
+def sample_times(folder, layer, *, eco=True, placement=None, dispatch_counts=False):
     rows = []
     for rank in range(8):
         path = folder / f"step0002-layer{layer:02}-rank{rank}.npz"
@@ -146,6 +169,29 @@ def sample_times(folder, layer, *, eco=True):
                 row.update(dispatch_to_singletons_sent_us=(staged-int(c[0]))/1000,
                            graph_to_replica_push_begin_us=(begin-graph)/1000,
                            graph_to_replica_push_end_us=(end-graph)/1000)
+            if placement is not None:
+                # Active single-copy experts have exactly one physical owner rank.
+                owners = np.stack([np.bincount(slots, minlength=256) > 0 for slots in placement]).sum(0)
+                pulls = events[events[:, 2] == 10]
+                single = pulls[owners[placement[rank, pulls[:, 6]]] == 1]
+                def tick(ev):
+                    return (ev[:, 1].astype(np.uint64) << 32) | ev[:, 0]
+                row.update(graph_to_dispatch_us=(int(c[0])-graph)/1000,
+                           graph_to_plan_us=(int(c[15])-graph)/1000,
+                           graph_to_shared_mma_us=(int(c[8])-graph)/1000)
+                if len(single):
+                    first = int(tick(single).min())
+                    row.update(dispatch_to_first_singleton_pull_us=(first-int(c[0]))/1000,
+                               first_singleton_pull_minus_plan_done_us=(first-int(c[16]))/1000)
+                if dispatch_counts:
+                    row_sent = tick(events[events[:, 2] == 18])
+                    totals_ready = tick(events[events[:, 2] == 19])
+                    if len(row_sent) != 1 or len(totals_ready) != 1:
+                        raise ValueError(f"missing or duplicate dispatch publication in {path.name}")
+                    if len(single) and first < int(totals_ready[0]):
+                        raise ValueError(f"singleton pull precedes dispatch totals in {path.name}")
+                    row.update(dispatch_to_count_row_stores_us=(int(row_sent[0])-int(c[0]))/1000,
+                               dispatch_to_fixed_totals_us=(int(totals_ready[0])-int(c[0]))/1000)
             fixed = first_fixed_pull(events)
             if fixed is not None:
                 issued, seen = fixed

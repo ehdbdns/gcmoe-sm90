@@ -94,6 +94,11 @@ def absolute(rows, rank, stamp, common, split_index=False):
     for row in rows.view(np.uint32):
         lo, hi, kind, cta, warp, seq, slot, m, n, valid, sm, source_index = map(int, row)
         now = (hi << 32) | lo
+        if kind in (18, 19):
+            name = "dispatch count row stores issued" if kind == 18 else "dispatch fixed totals ready to publish"
+            events.append(dict(ph="i", s="t", pid=rank, tid="dispatch counts", name=name, ts=stamp(now),
+                               args={**common, "cta": cta, "sm": sm}))
+            continue
         if kind == 17:
             # This is an acknowledgement on the final sender's device clock.
             events.append(dict(ph="i", s="t", pid=rank, tid="singleton publication",
@@ -224,7 +229,9 @@ def export(folder, prefix, *, check_quota=True):
                 if fixed is not None:
                     issued, seen = fixed
                     span("singleton receiver", "counts acquired to first singleton pull", seen, issued)
-                detail.extend(absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample))
+                decoded = absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample)
+                overview.extend(dict(event) for event in decoded if event["tid"] == "dispatch counts")
+                detail.extend(decoded)
             ranks.append(dict(**common, slot_counts=counts.tolist(), block_m=bm, active=int((counts > 0).sum()),
                               moe_ns=finish-graph, routed_ns=clocks[7]-clocks[4] if common["tokens"] else 0,
                               price=clocks[19] if eco else None, offered=clocks[18] if eco else None,
