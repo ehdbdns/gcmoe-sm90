@@ -58,8 +58,10 @@ apply_gc_patch() {
 }
 apply_gc_patch "$root/eco-upstream" split_index
 performance_pair=0
-if [[ ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
-if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then
+if [[ ${GLM_PEAK_TWO:-0} == 1 || ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
+if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
+  apply_gc_patch "$root/eco-upstream" peak2
+elif [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then
   cp -R "$root/eco-upstream" "$root/dispatch-upstream"
   apply_gc_patch "$root/dispatch-upstream" dispatch_counts
 elif [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
@@ -162,6 +164,7 @@ unset GC_MOE_ECO_UNIT_CFG GC_MOE_ECO_OBJECTIVE GC_MOE_ECO_BLOCK_M GC_MOE_ECO_HEL
 unset GC_MOE_PREFIX_DIAG GC_MOE_VANILLA_STATS_REPLAY SM90_SIX_ARM SM90_EIGHT_ARM SM90_AUCTION_PAIR
 if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
   export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_ECO_UNIT_CFG=249,89,1,6,0
+  if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then export GC_MOE_SM100_SHARED_FIRST=0; fi
 elif [[ ${GLM_REFIT4:-0} == 1 ]]; then
   export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_ECO_UNIT_CFG=66,74,1,6,0
   # CPU-only archive analysis. Keep its dependencies out of the CUDA interpreters.
@@ -193,6 +196,7 @@ if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
 if [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(rr eco8)
+  if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then arms=(eco8_peak2); fi
   if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then arms=(eco8 eco8_dispatch); fi
 elif [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py stage "$root" "$GLM_SPLIT_INDEX_REFERENCE"

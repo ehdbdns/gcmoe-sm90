@@ -12,8 +12,11 @@ import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
-PERFORMANCE_PAIR = DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
+PEAK_TWO = os.getenv("GLM_PEAK_TWO") == "1"
+PERFORMANCE_PAIR = PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
 PAIR_ARMS = ("eco8", "eco8_dispatch") if DISPATCH_PAIR else ("rr", "eco8")
+if PEAK_TWO:
+    PAIR_ARMS = ("eco8_peak2",)
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in (32, 64, 128):
@@ -31,6 +34,8 @@ if COMPACT_B128:
 SLOT_PRICE = (249, 89)
 NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
+if PEAK_TWO:
+    SLOT_BUDGETS["eco8_peak2"] = 8
 if DISPATCH_PAIR:
     SLOT_BUDGETS["eco8_dispatch"] = 8
 
@@ -148,7 +153,7 @@ def validate_refit_setup(arm, setup, native_setup=None):
     roles = [[2, 1, 136], [1, 0, 11 if eco else 12]]
     if eco:
         roles.append([4, 0, 1])
-    if arm == "eco8_dispatch":
+    if arm in ("eco8_dispatch", "eco8_peak2"):
         roles[0], roles[1] = roles[1], roles[0]
     roles.append([3, 1, 64])
     if len(setup) != 8 or (native_setup is not None and len(native_setup) != 8):
@@ -247,7 +252,7 @@ def arm_run(root, arm):
         "arm": arm,
         "setup": rpc("glm_setup"),
     }
-    if DISPATCH_PAIR:
+    if DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
     if PERFORMANCE_PAIR:
@@ -448,7 +453,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "m_ir": (m.max(-1) / m.mean(-1)).mean(),
         }
         if os.getenv("GLM_REFIT4") == "1":
-            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm != "eco8_dispatch")
+            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2"))
         if os.getenv("GLM_GRID_SOURCE"):
             if not PERFORMANCE_PAIR:
                 validate_refit_setup(arm, data["setup"], native["setup"])
@@ -470,7 +475,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             score = clocks[:, :, :, 19]
             if os.getenv("GLM_GRID_SOURCE"):
                 wb, wa = SLOT_PRICE
-                if not PERFORMANCE_PAIR:
+                if not PERFORMANCE_PAIR or PEAK_TWO:
                     np.testing.assert_array_equal(score, t + wb * m + wa * a)
                 row.update(wb=wb, wa=wa, slack=bm + wb + wa)
             routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
@@ -510,19 +515,29 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             phases[arm].update(
                 replay2_rank_timings={
                     layer: sample_times(root / arm / "perfetto", layer, eco=arm.startswith("eco"),
-                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR else None,
+                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR or PEAK_TWO else None,
                                         dispatch_counts=arm == "eco8_dispatch")
                     for layer in LAYERS},
                 slow_rank_dispatch_to_first_pull_us=np.take_along_axis(
                     clocks[..., 2] - clocks[..., 0], slow, axis=2).mean() / 1000,
                 peak_routed_us=(clocks[..., 7] - clocks[..., 4]).max(-1).mean() / 1000,
                 moe_us_by_50_steps=(span.max(-1) / 1000).reshape(20, 50, 75).mean((1, 2)).tolist())
+            if PEAK_TWO:
+                from glm53_peak_repair import launch_metrics, repair_totals, routed_balance
+                phases[arm].update(routed_balance(routed), **launch_metrics(clocks))
+                row.update(repair_totals(root / arm))
         summaries.append(row)
     if PERFORMANCE_PAIR:
         if tuple(arms) != PAIR_ARMS:
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
     for row in summaries:
+        if PEAK_TWO:
+            from glm53_peak_repair import historical_row
+            baseline = float(historical_row()["moe_us"])
+            row.update(vs_historical_eco8_us=row["moe_us"]-baseline,
+                       vs_historical_eco8_pct=100*(row["moe_us"]/baseline-1))
+            continue
         if PERFORMANCE_PAIR:
             reference = PAIR_ARMS[0]
             delta = row["moe_us"] - summaries[0]["moe_us"]
@@ -559,9 +574,12 @@ if __name__ == "__main__":
         for arm in PAIR_ARMS:
             for layer in LAYERS:
                 export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
-        if DISPATCH_PAIR:
+        if DISPATCH_PAIR or PEAK_TWO:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, PAIR_ARMS, LAYERS)
+        if PEAK_TWO:
+            from glm53_peak_repair import compare
+            compare(root, Path(os.environ["GLM_SPLIT_INDEX_REFERENCE"]))
     elif args.action == "report":
         reduce(root, tuple(SLOT_BUDGETS) if os.getenv("GLM_SLOT_BUDGETS") == "1" else ARMS)
     else:

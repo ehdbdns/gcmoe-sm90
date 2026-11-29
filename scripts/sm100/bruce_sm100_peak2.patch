@@ -1,0 +1,106 @@
+diff --git a/gc_moe/eco/eco_unit_kernel.cu b/gc_moe/eco/eco_unit_kernel.cu
+index 9e18581..887f668 100644
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -844,6 +844,78 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     };
+ #include "eco_unit_auction.cuh"
+     plan_sync();
++    // Post-auction EP8 repair. Only the 512 plan threads reach these barriers.
++    // The canonical unit may contain exactly BM tokens when demand is divisible by BM.
++    static_assert(kR == 8 && kS * kMaxCopy <= kPlanThreads && kWB + kBM + kWA < 1023);
++    uint32_t repair_tags = 0;  // thread 0: first gain, then 1 + second gain if scanned
++    if (warm) {
++        #pragma unroll
++        for (int pass = 0; pass < 2; ++pass) {
++            if (pass == 1 && csh[kPlanWarps] == 0) break;
++            int high = 0, runner_up = 0, donor = 0, sum = 0;
++            #pragma unroll
++            for (int r = 0; r < static_cast<int>(kR); ++r) {
++                const int load = T[r];
++                sum += load;
++                if (load > high) {
++                    runner_up = high; high = load; donor = r;
++                } else {
++                    runner_up = max(runner_up, load);
++                }
++            }
++            const int min_gain = pass == 0 ? 1 : 7;
++            if (high - runner_up < min_gain) break;
++            const int local = tid / kMaxCopy, copy = tid % kMaxCopy;
++            const int src = donor * kS + local;
++            unsigned key = 0;
++            if (local < kS && copy < clen[src] && clen[src] > 1) {
++                const int dst = cslot[cst[src] + copy];
++                const int receiver = dst / kS;
++                if (receiver != donor) {
++                    #pragma unroll
++                    for (int tail = 0; tail < 2; ++tail) {
++                        if (tail ? (!pf[src] || pf[dst]) : y[src] == 0) continue;
++                        const int n = tail ? rm[src] : kBM;
++                        const int price = kWB + n;
++                        const int donor_after = high - price - (cnt[src] == 1 ? kWA : 0);
++                        const int recv_after = T[receiver] + price + (cnt[dst] == 0 ? kWA : 0);
++                        const int gain = high - max(runner_up, max(donor_after, recv_after));
++                        if (gain >= min_gain && (recv_after - (kWB + kBM + kWA))*int(kR) <= sum) {
++                            // Max gain, then prefer an active destination, then stable slot/copy/unit order.
++                            const unsigned tie = 2047u - (2 * tid + tail);
++                            key = max(key, (unsigned(gain) << 12) | (unsigned(cnt[dst] > 0) << 11) | tie);
++                        }
++                    }
++                }
++            }
++            const unsigned warp_key = __reduce_max_sync(~0u, key);
++            if (lane == 0) csh[warp] = warp_key;
++            plan_sync();
++            if (warp == 0) {
++                const unsigned best = __reduce_max_sync(~0u, lane < kPlanWarps ? unsigned(csh[lane]) : 0u);
++                if (lane == 0) {
++                    const unsigned gain = best >> 12;
++                    csh[kPlanWarps] = best;
++                    repair_tags |= pass == 0 ? gain : ((gain + 1) << 10);
++                    if (best) {
++                        const unsigned choice = 2047u - (best & 2047u), pair = choice / 2;
++                        const int a = donor * kS + pair / kMaxCopy;
++                        const int b = cslot[cst[a] + pair % kMaxCopy];
++                        const bool tail = choice & 1;
++                        const int price = kWB + (tail ? rm[a] : kBM);
++                        T[donor] -= price + (cnt[a] == 1 ? kWA : 0);
++                        T[b / kS] += price + (cnt[b] == 0 ? kWA : 0);
++                        --cnt[a]; ++cnt[b];
++                        if (tail) { pf[a] = 0; pf[b] = 1; }
++                        else { --y[a]; ++y[b]; }
++                    }
++                }
++            }
++            // Commit before selecting the second donor or reading final quotas.
++            plan_sync();
++        }
++    }
++
+     if (tid == 0) {
+         milestone(21);
+         trace_point(buffer, 18);
+@@ -881,7 +953,8 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+ #endif
+     }
+ #if OFF_MEASUREMENT
+-    if (tid == rank) measurement[19] = T[tid];
++    // The low word remains the final rank price. Use the same trace store and graph copy.
++    if (tid == 0) measurement[19] = (1ull << 52) | (uint64_t(repair_tags) << 32) | uint32_t(T[rank]);
+ #endif
+     // ---- next call's warm state (after the release, off the critical path): this plan's quotas of the replicated
+     // slots, then the counts
+diff --git a/gc_moe/runtime/gc_moe.py b/gc_moe/runtime/gc_moe.py
+index 2f27e0b..625f019 100644
+--- a/gc_moe/runtime/gc_moe.py
++++ b/gc_moe/runtime/gc_moe.py
+@@ -220,7 +220,7 @@ class _ChildGraph:
+         # Compute begins with shared-expert work. Insert that root first when
+         # requested. Dispatch and plan remain independently runnable roots.
+         role_context = {1: 0, 2: 1, 3: 1, 4: 1, 5: 1}
+-        roles_order = (2, 1, 4, 5, 3) if shared_first else (4, 1, 2, 5, 3)
++        roles_order = (2, 1, 4, 5, 3) if shared_first else (1, 2, 4, 5, 3)
+         order = [roles.index(role) for role in roles_order if role in roles]
+         try:
+             self.graph = _ok(cu.cuGraphCreate(0))

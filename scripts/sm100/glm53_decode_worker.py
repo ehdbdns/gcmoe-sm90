@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, PERFORMANCE_PAIR, SOURCE
+from glm53_matrix import BS, PEAK_TWO, PERFORMANCE_PAIR, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -401,7 +401,7 @@ class GlmWorker:
                 if not PERFORMANCE_PAIR and (not torch.equal(sample["counts"], s.recv[1, layer - 3])
                                             or not torch.equal(sample["clocks"], s.clocks[1, layer - 3])):
                     raise ValueError("captured sample differs from replay 2 archive")
-                save_sample(sample, ticks, folder, rank=s.rank, step=2, layer=layer, block_m=s.bm)
+                save_sample(sample, ticks, folder, rank=s.rank, step=2, layer=layer, block_m=s.bm, peak_two=PEAK_TWO)
             del self.window
         return True
 
@@ -419,8 +419,13 @@ class GlmWorker:
         folder = ROOT / LABEL
         if PERFORMANCE_PAIR:
             if phase == "measure":
+                clocks = s.clocks[:-1].cpu().numpy()
+                extra = {}
+                if PEAK_TWO:
+                    from glm53_peak_repair import unpack_repairs
+                    extra["repairs"] = unpack_repairs(clocks)
                 np.savez(folder / f"measure-rank{s.rank}.npz", counts=s.recv[:-1].cpu().numpy(),
-                         clocks=s.clocks[:-1].cpu().numpy(), bm=s.bm)
+                         clocks=clocks, bm=s.bm, **extra)
             return {"boundary": {"kv_mode": "in_process"}, "full_replays": s.full_replays}
         ids, gates = s.ids[:-1].cpu(), s.gates[:-1].cpu()
         if ARM == "vanilla":

@@ -56,8 +56,13 @@ def stage(root, source):
 
 def pair_inputs(root, source):
     check_separate(source, root)
+    if os.getenv("GLM_PEAK_TWO") == "1":
+        from glm53_peak_repair import HISTORY
+        for filename in ("main.csv", "placement-extra8.npy"):
+            if file_hash(source / filename) != file_hash(HISTORY / filename):
+                raise ValueError(f"expected the archived dispatch-pair input bank: {filename}")
     names = ["model", "prompts.json", "tokens.json", "placement-extra8.npy"]
-    if os.getenv("GLM_DISPATCH_PAIR") != "1":
+    if os.getenv("GLM_DISPATCH_PAIR") != "1" and os.getenv("GLM_PEAK_TWO") != "1":
         names.append("placement-extra1.npy")
     names.extend(f"{phase}-reference-{rank}.pt" for phase in ("stats", "measure") for rank in range(8))
     for name in names:

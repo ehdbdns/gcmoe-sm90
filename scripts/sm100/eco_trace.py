@@ -31,9 +31,12 @@ class ProfileWindow:
         return self.ticks.cpu().numpy()
 
 
-def save_sample(values, ticks, folder, *, rank, step, layer, block_m):
+def save_sample(values, ticks, folder, *, rank, step, layer, block_m, peak_two=False):
     stem = f"step{step:04d}-layer{layer:02d}-rank{rank}"
     readings = {key: value.detach().cpu().numpy() for key, value in values.items()}
+    if peak_two:
+        from glm53_peak_repair import unpack_repairs
+        readings["repairs"] = unpack_repairs(readings["clocks"])
     if "events" in readings:
         used = int(readings["clocks"][20])
         if not 0 <= used <= len(readings["events"]):

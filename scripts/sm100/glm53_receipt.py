@@ -72,7 +72,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["rr", "eco8"] and os.getenv("GLM_FIRST_L1_PAIR") == "1")
+        if ((arms == ["eco8_peak2"] and os.getenv("GLM_PEAK_TWO") == "1")
+                or (arms == ["rr", "eco8"] and os.getenv("GLM_FIRST_L1_PAIR") == "1")
                 or (arms == ["eco8", "eco8_dispatch"] and os.getenv("GLM_DISPATCH_PAIR") == "1")):
             receipt["fairness_audit"] = "skipped"
         elif arms != ["vanilla", "rr", "eco8", "eco12"] and not (arms == ["eco8"] and os.getenv("GLM_SPLIT_INDEX_REFERENCE")):
@@ -80,7 +81,7 @@ def collect(root, out, rc):
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
