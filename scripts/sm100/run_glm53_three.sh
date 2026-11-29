@@ -45,20 +45,25 @@ echo "67105182741957269ed1f3a321a091ea78a5ee363ba7707eb814baac8048370d  scripts/
 mkdir "$root/upstream"
 tar -xzf scripts/sm100/bruce-af5a7a7.tar.gz -C "$root/upstream"
 (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_eco.patch")
-if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
-  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_split_index.patch")
-fi
-if [[ ${GLM_SINGLETON_COUNTS:-0} == 1 ]]; then
-  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_singleton_counts.patch")
-fi
-if [[ ${GLM_SLOT_TOTALS:-0} == 1 ]]; then
-  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_slot_totals.patch")
-fi
-if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
-  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_rr_first_l1.patch")
-fi
 cp -R source/gc_moe/eplb "$root/upstream/gc_moe/"
 cp source/gc_moe/eco/meta_sm{90,100}.py "$root/upstream/gc_moe/eco/"
+
+# Each arm starts a new Python process. Keep the split-index ECO and the
+# control in separate import trees so the RR scheduler cannot change ECO.
+cp -R "$root/upstream" "$root/eco-upstream"
+apply_gc_patch() {
+  (cd "$1" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_$2.patch")
+}
+apply_gc_patch "$root/eco-upstream" split_index
+if [[ ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then
+  for patch in split_index singleton_counts slot_totals rr_first_l1; do
+    apply_gc_patch "$root/upstream" "$patch"
+  done
+else
+  # These two explicit historical replay modes select their original kernels.
+  if [[ ${GLM_SINGLETON_COUNTS:-0} == 1 ]]; then apply_gc_patch "$root/eco-upstream" singleton_counts; fi
+  if [[ ${GLM_SLOT_TOTALS:-0} == 1 ]]; then apply_gc_patch "$root/eco-upstream" slot_totals; fi
+fi
 blib=$("$base" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
 storage=$(dirname "$(dirname "$root")")
 py=''
@@ -316,7 +321,10 @@ WARM
   echo "$(date -Is) starting $arm $grant"
   code=0
   log="$root/$arm-extra$extra-try$retry.log"
-  "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
+  arm_upstream="$root/upstream"
+  if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
+  PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
+    "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
   export CUDA_VISIBLE_DEVICES=''
   flock -u 9
   echo "$(date -Is) released $arm"

@@ -8,7 +8,7 @@ unset GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REF
 if [[ ${2:-} == --first-l1-pair ]]; then
   [[ $# == 3 ]] || { echo "expected --first-l1-pair previous-inputs" >&2; exit 2; }
   export GLM_FIRST_L1_PAIR=1
-  set -- "$1" --slot-totals "$3"
+  set -- "$1" --split-index "$3"
 fi
 if [[ ${2:-} == --slot-totals ]]; then
   [[ $# == 3 ]] || { echo "expected --slot-totals previous-split-results" >&2; exit 2; }

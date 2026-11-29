@@ -1,5 +1,7 @@
 # SM100 · GLM-5.3 EP8 · EPLB+RR1 与 EPLB+ECO8 首个 routed L1 两臂实测
 
+**历史任务已完成。** 下方命令固定到两臂均提前领首票的历史执行包。当前 GLM 执行器的 ECO 默认采用分批发索引版（`678d587`，每卡 128 流时实测 158.508 µs/层），RR1 对照仍采用提前领首票。这次切换只更新代码和执行包。[当前执行包](./glm53_first_l1_pair_executor.tar.gz) · [分批版实测与 trace](./REPLY_SM100_GLM53_B128_ECO8_SPLIT_INDEX.md) · [历史两臂回执](./REPLY_SM100_GLM53_B128_RR1_ECO8_FIRST_L1.md)
+
 本轮只执行下面两臂，各一次。以本轮 RR1 为基线，比较完整 MoE 的八卡最慢 rank 耗时。每个 compute cluster 都先从原有队列领取第一张 routed L1 票，确定对应槽、M 块和 N tile 后就发给 CTA。该 M 块数据就绪后才可发起 MMA。后续槽的计数可以继续到达。
 
 | 执行顺序 | 每卡额外专家槽 | Compute SM | Dispatch SM | Plan SM | 计数与路由 |
