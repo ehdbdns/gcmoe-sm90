@@ -12,12 +12,13 @@ import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
+SHARED_PREFETCH = os.getenv("GLM_SHARED_PREFETCH") == "1"
 ORDERED_START = os.getenv("GLM_ORDERED_START") == "1"
 PEAK_TWO = os.getenv("GLM_PEAK_TWO") == "1"
 PERFORMANCE_PAIR = PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
 PAIR_ARMS = ("eco8", "eco8_dispatch") if DISPATCH_PAIR else ("rr", "eco8")
 if PEAK_TWO:
-    PAIR_ARMS = ("eco8_peak2",)
+    PAIR_ARMS = ("eco8_prefetch",) if SHARED_PREFETCH else ("eco8_peak2",)
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in (32, 64, 128):
@@ -36,7 +37,7 @@ SLOT_PRICE = (249, 89)
 NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
 if PEAK_TWO:
-    SLOT_BUDGETS["eco8_peak2"] = 8
+    SLOT_BUDGETS[PAIR_ARMS[0]] = 8
 if DISPATCH_PAIR:
     SLOT_BUDGETS["eco8_dispatch"] = 8
 
@@ -154,7 +155,7 @@ def validate_refit_setup(arm, setup, native_setup=None):
     roles = [[2, 1, 136], [1, 0, 11 if eco else 12]]
     if eco:
         roles.append([4, 0, 1])
-    if arm in ("eco8_dispatch", "eco8_peak2"):
+    if arm in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch"):
         roles[0], roles[1] = roles[1], roles[0]
     roles.append([3, 1, 64])
     if len(setup) != 8 or (native_setup is not None and len(native_setup) != 8):
@@ -163,6 +164,8 @@ def validate_refit_setup(arm, setup, native_setup=None):
         expected = dict(rank=rank, slots=slots,
                         block_m=BLOCK_M, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
                         eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
+        if SHARED_PREFETCH:
+            expected["shared_prefetch_active"] = True
         if native_setup is not None:
             expected["gpu"] = native_setup[rank]["gpu"]
         for field, want in expected.items():
@@ -253,6 +256,8 @@ def arm_run(root, arm):
         "arm": arm,
         "setup": rpc("glm_setup"),
     }
+    if SHARED_PREFETCH:
+        result["start_policy"] = "independent_roots_shared_l1_descriptor_prefetch"
     if ORDERED_START:
         result["start_policy"] = "dispatch_epoch_then_shared_mma_then_plan"
     if DISPATCH_PAIR or PEAK_TWO:
@@ -330,6 +335,16 @@ def arm_run(root, arm):
         elapsed_key = phase + ("_wall_s" if PERFORMANCE_PAIR else "_wall_s_with_audit")
         result[elapsed_key] = time.monotonic() - t
         print(f"{arm} {phase} complete", flush=True)
+    if SHARED_PREFETCH:
+        # All timed replays and timing snapshots are complete. Reuse the loaded layer.
+        pending = folder / "timing-result.json"
+        pending.write_text(json.dumps(result, indent=2))
+        checks = rpc("glm_check_shared_prefetch")
+        (folder / "prefetch-output.json").write_text(json.dumps(checks, indent=2) + "\n")
+        from glm53_shared_prefetch import check_outputs
+        check_outputs(checks)
+        pending.replace(folder / "result.json")
+        return
     if arm == "vanilla":
         (root / "tokens.json").write_text(json.dumps({"tokens": tokens}))
     elif not PERFORMANCE_PAIR and tokens != json.loads((root / "tokens.json").read_text())["tokens"]:
@@ -467,7 +482,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "m_ir": (m.max(-1) / m.mean(-1)).mean(),
         }
         if os.getenv("GLM_REFIT4") == "1":
-            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2"))
+            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch"))
         if os.getenv("GLM_GRID_SOURCE"):
             if not PERFORMANCE_PAIR:
                 validate_refit_setup(arm, data["setup"], native["setup"])
@@ -548,6 +563,12 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
     for row in summaries:
+        if SHARED_PREFETCH:
+            from glm53_shared_prefetch import historical_moe
+            baseline = historical_moe()
+            row.update(vs_peak2_us=row["moe_us"]-baseline,
+                       vs_peak2_pct=100*(row["moe_us"]/baseline-1))
+            continue
         if PEAK_TWO:
             from glm53_peak_repair import historical_row
             baseline = float(historical_row()["moe_us"])
@@ -593,7 +614,10 @@ if __name__ == "__main__":
         if DISPATCH_PAIR or PEAK_TWO:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, PAIR_ARMS, LAYERS)
-        if PEAK_TWO:
+        if SHARED_PREFETCH:
+            from glm53_shared_prefetch import report
+            report(root, PAIR_ARMS[0])
+        elif PEAK_TWO:
             from glm53_peak_repair import compare
             compare(root, Path(os.environ["GLM_SPLIT_INDEX_REFERENCE"]))
             if ORDERED_START:

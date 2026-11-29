@@ -1,0 +1,111 @@
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 70462d2..15bf321 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -286,7 +286,8 @@ class GCMoERoleKernel:
+                  *, role_config, combine_geometry: tuple[int, int, int] | None = None,
+                  routed_weight_linger: bool = False,
+                  eco_logical_experts: int = 0, eco_trace: bool = False,
+-                 cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0):
++                 cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0,
++                 shared_prefetch: bool = False):
+         if role_config.role != role or role_config.block_m != block_m:
+             raise ValueError('kernel role/block M differs from its host configuration')
+         math_stages = role_config.num_stages
+@@ -305,6 +306,7 @@ class GCMoERoleKernel:
+         self.role = role
+         self.trace_offset = trace_offset
+         self.trace_capacity = trace_capacity
++        self.shared_prefetch = shared_prefetch
+         # ECO online split: `topk_idx` holds logical experts, every one of the `num_ranks * local_experts`
+         # physical slots serves one logical expert (EcoMeta), single-copy slots go first on every rank and
+         # replica slots take the quotas of the plan role (role 4)
+@@ -1499,7 +1501,16 @@ class GCMoERoleKernel:
+                     self._eco_trace(signals, 8, 2)
+                     self._eco_trace_ring(signals, 6, True)
+         elif cutlass.const_expr(self.role == 2):
+-            if physical_warp == 0:
++            if cutlass.const_expr(self.shared_prefetch):
++                # Only shared L1 consumes descriptors before the first shared MMA.
++                # Both TMA producer warps can issue their own cache hints.
++                if physical_warp == 0:
++                    prefetch_tensormap(tensor_map_9.iterator)
++                    prefetch_tensormap(tensor_map_10.iterator)
++                elif physical_warp == 1:
++                    prefetch_tensormap(tensor_map_11.iterator)
++                    prefetch_tensormap(tensor_map_12.iterator)
++            elif physical_warp == 0:
+                 # Each descriptor has its own aligned by-value kernel
+                 # parameter, in the configuration's map order.
+                 prefetch_tensormap(tensor_maps.iterator)
+@@ -1550,6 +1561,34 @@ class GCMoERoleKernel:
+                 warpgroup_reg_dealloc(self.non_epi_registers)
+             else:
+                 warpgroup_reg_alloc(self.epi_registers)
++            if cutlass.const_expr(self.shared_prefetch):
++                # Cache the remaining maps from epilogue warps while warp 3
++                # schedules and warps 0/1 load. No consumer waits for a hint.
++                if physical_warp == 4:
++                    prefetch_tensormap(tensor_map_13.iterator)
++                    prefetch_tensormap(tensor_map_14.iterator)
++                    prefetch_tensormap(tensor_map_15.iterator)
++                elif physical_warp == 5:
++                    prefetch_tensormap(tensor_map_16.iterator)
++                    prefetch_tensormap(tensor_map_17.iterator)
++                elif physical_warp == 6:
++                    prefetch_tensormap(tensor_maps.iterator)
++                    prefetch_tensormap(tensor_map_1.iterator)
++                    prefetch_tensormap(tensor_map_2.iterator)
++                    prefetch_tensormap(tensor_map_3.iterator)
++                elif physical_warp == 7:
++                    prefetch_tensormap(tensor_map_4.iterator)
++                    prefetch_tensormap(tensor_map_5.iterator)
++                    prefetch_tensormap(tensor_map_6.iterator)
++                elif physical_warp == 8:
++                    prefetch_tensormap(tensor_map_7.iterator)
++                    prefetch_tensormap(tensor_map_8.iterator)
++                elif physical_warp == 9:
++                    if cutlass.const_expr(self.use_small_tile_path):
++                        prefetch_tensormap(tensor_map_18.iterator)
++                        prefetch_tensormap(tensor_map_19.iterator)
++                        prefetch_tensormap(tensor_map_20.iterator)
++                        prefetch_tensormap(tensor_map_21.iterator)
+             iteration = Uint32(0)
+             # Dual-buffered receive sums: poll the generation selected by
+             # the persistent parity word (volatile read, fresh from L2).
+diff --git a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+index 846a3e4..86399d8 100644
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -635,7 +635,10 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                            sym_buffer.num_experts - eco_logical) if eco else ()
+     trace = dict(trace_offset=sym_buffer.trace_offset if sym_buffer.trace_level else 0,
+                  trace_capacity=sym_buffer.trace_capacity)
+-    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, *trace.values())
++    shared_prefetch = (eco and not _eco_helper and config.shared_experts == 1
++                       and config.tokens == 128 and config.block_m == 64
++                       and os.environ.get('GC_MOE_SM100_SHARED_PREFETCH') == '1')
++    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights, stats,
+                        nvlink_timeout_secs, routed_weight_linger,
+@@ -683,7 +686,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                         routed_weight_linger=routed_weight_linger,
+                         role_config=role_configs[index],
+                         combine_geometry=combine_geometry if role == 3 else None,
+-                        eco_logical_experts=eco_logical, eco_trace=False, **trace)
++                        eco_logical_experts=eco_logical, eco_trace=False,
++                        shared_prefetch=role == 2 and shared_prefetch, **trace)
+                     role_kernels.append(role_kernel)
+                 helper_kernel = None
+                 if _eco_helper:
+@@ -831,6 +835,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
+         if _eco_helper:
+             arguments += ((signal_arg, peer_arg, rank_arg, token_arg,
+                            clamp_arg, alpha_arg, *map_args),)
++    if eco:
++        # The untimed A/A/B replay checks the role actually bound to each graph.
++        context.last_compute_prefetch = shared_prefetch, prepared.binaries[1].cubin
+     return list(prepared.binaries), arguments
+
+ def launch_gc_moe(config, y, l1_weights, l2_weights, sym_buffer,

@@ -72,7 +72,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["eco8_peak2"] and os.getenv("GLM_PEAK_TWO") == "1")
+        if ((arms == ["eco8_prefetch"] and os.getenv("GLM_SHARED_PREFETCH") == "1")
+                or (arms == ["eco8_peak2"] and os.getenv("GLM_PEAK_TWO") == "1")
                 or (arms == ["rr", "eco8"] and os.getenv("GLM_FIRST_L1_PAIR") == "1")
                 or (arms == ["eco8", "eco8_dispatch"] and os.getenv("GLM_DISPATCH_PAIR") == "1")):
             receipt["fairness_audit"] = "skipped"
@@ -81,7 +82,7 @@ def collect(root, out, rc):
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
@@ -102,7 +103,7 @@ def collect(root, out, rc):
             if not f.is_file():
                 continue
             rel = f.relative_to(root)
-            public = f.name in ("setup.json", "result.json", "memory.json", "first-step-order.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
+            public = f.name in ("setup.json", "result.json", "memory.json", "first-step-order.json", "prefetch-output.json", "timing-result.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
             if not public and receipt.get("fairness_audit") == "skipped":
                 receipt["files"].append({"path": str(rel), "bytes": f.stat().st_size})
                 continue

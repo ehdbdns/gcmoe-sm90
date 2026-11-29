@@ -61,7 +61,11 @@ performance_pair=0
 if [[ ${GLM_PEAK_TWO:-0} == 1 || ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
 if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
-  if [[ ${GLM_ORDERED_START:-0} == 1 ]]; then
+  if [[ ${GLM_SHARED_PREFETCH:-0} == 1 ]]; then
+    [[ ${GLM_ORDERED_START:-0} == 0 ]]
+    apply_gc_patch "$root/eco-upstream" shared_prefetch
+    export GC_MOE_SM100_SHARED_PREFETCH=1
+  elif [[ ${GLM_ORDERED_START:-0} == 1 ]]; then
     apply_gc_patch "$root/eco-upstream" ordered_start
     export GC_MOE_SM100_ORDERED_START=1
   fi
@@ -200,7 +204,8 @@ if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
 if [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(rr eco8)
-  if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then arms=(eco8_peak2); fi
+  if [[ ${GLM_SHARED_PREFETCH:-0} == 1 ]]; then arms=(eco8_prefetch)
+  elif [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then arms=(eco8_peak2); fi
   if [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then arms=(eco8 eco8_dispatch); fi
 elif [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py stage "$root" "$GLM_SPLIT_INDEX_REFERENCE"

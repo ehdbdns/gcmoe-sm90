@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SOURCE
+from glm53_matrix import BS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -323,6 +323,7 @@ class GlmWorker:
             "dispatch_sms": ctx.dispatch_sms,
             "compute_sms": ctx.compute_sms,
             "roles": ctx.ep8_roles,
+            **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH else {}),
             "trace_level": s.buf.trace_level,
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,
@@ -394,6 +395,10 @@ class GlmWorker:
         s.on.fill_(1)
         torch.cuda.synchronize()
         return True
+
+    def glm_check_shared_prefetch(self):
+        from glm53_shared_prefetch import replay_layer
+        return replay_layer(STATE)
 
     def glm_check_start(self):
         from glm53_ordered_start import check_order
