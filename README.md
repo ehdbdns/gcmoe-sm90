@@ -5,6 +5,8 @@
 > 完整移植到 SM90 CuTe DSL，并在 vLLM 上跑通 **五臂**：
 > 原生（无副本）/ random+rr / eplb+rr / eplb+eco / eplb+eco+SM-reuse。
 
+当前 H20 EP8 整模实验的 ECO8 臂使用线性价格 `T + 26M + A`。每次 warm 拍卖后最多做两笔峰值修正，第二笔需要使预测峰值再降低至少 7 个价格单位。[整模启动器](scripts/sm90/run_live_grid.sh) · [BS256 实测回执](docs/trace_handover_20261119/REPLY_SM90_BS256_ECO8_SECOND_PEAK.md)
+
 ## SM90 主表 · 8×H20 · BS32–1024
 
 DeepSeek-V4.1-Flash，TP=EP=8。四臂为原生无副本、随机放置 + RR、逐层 EPLB + RR、逐层 EPLB + fine ECO。MoE 耗时为每层八个 rank 中最长的 graph 起点至 combine 结束跨度，再对采样窗口取平均。变化百分比以同档原生为分母，负值表示耗时减少。

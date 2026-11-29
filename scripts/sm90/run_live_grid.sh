@@ -21,7 +21,7 @@ cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
 exec 8>"$job/live-grid.lock"
 flock -n 8 || { echo 'another launcher is using this job'; exit 2; }
-stamp="live15"
+stamp="live15-peak2"
 if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
 if (( second_study )); then stamp="second-peak-256"; fi
 if [[ -f $job/mode ]]; then
@@ -95,11 +95,13 @@ for size in "${sizes[@]}"; do
   for variant in "${arms[@]}"; do
     arm=$variant
     export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=0 GC_MOE_SM90_READY_CLOCKS=$peak_study
-    if [[ $variant == eco_peak || $variant == eco_peak2 ]]; then
+    # The live ECO arm uses two peak moves. The study's ECO and eco_peak
+    # controls explicitly select zero and one move, respectively.
+    if [[ $variant == eco_peak || $variant == eco_peak2 || ( $variant == eco && $peak_study == 0 ) ]]; then
       arm=eco
       export GC_MOE_SM90_PEAK_MOVE=1
+      if [[ $variant != eco_peak ]]; then export GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7; fi
     fi
-    if (( second_study )); then export GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7; fi
     dst="$job/bs$size/$variant"
     mkdir -p "$dst"
     if [[ -s $dst/row.json ]]; then continue; fi
