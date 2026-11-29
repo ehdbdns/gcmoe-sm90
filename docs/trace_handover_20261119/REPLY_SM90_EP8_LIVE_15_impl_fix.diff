@@ -1,0 +1,20 @@
+diff --git a/scripts/sm90/live_grid.py b/scripts/sm90/live_grid.py
+index 1c5b43c..e785249 100644
+--- a/scripts/sm90/live_grid.py
++++ b/scripts/sm90/live_grid.py
+@@ -6,6 +6,15 @@ import time
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++# Register the gc_moe backend and the vLLM warmup shim exactly as the
++# production driver does; without these, vLLM rejects moe_backend='gc_moe'
++# for MXFP4. Under spawn workers each interpreter must import it itself.
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'patches'))
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integration'))
++import vllm_warmup_compat  # noqa: E402
++
++vllm_warmup_compat.install()
++import deepep_compare  # noqa: E402,F401  (registers the gc_moe backend)
+ 
+ 
+ def short_prompts(records, count, width=32):
