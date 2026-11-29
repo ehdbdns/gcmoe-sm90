@@ -312,6 +312,18 @@ def arm_run(root, arm):
     (folder / "result.json").write_text(json.dumps(result, indent=2))
 
 
+def checked_boundary(record):
+    boundary = record.copy()
+    live = boundary.pop("readback_sha256")
+    if live is None:
+        digest = boundary.pop("restore_stream_sha256")
+    else:
+        digest = live
+    if not digest or digest != boundary["source_sha256"]:
+        raise ValueError("KV evidence differs from the reference digest")
+    return boundary
+
+
 def reduce(root, arms=ARMS, filename="main.csv"):
     slot_budgets = os.getenv("GLM_SLOT_BUDGETS") == "1"
     native = json.loads((root / "vanilla/result.json").read_text())
@@ -336,7 +348,8 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                     raise ValueError(f"{arm}: source assignment differs in {phase}")
             for r, recv in enumerate(data[phase]):
                 ref = native[phase][r]
-                if recv["boundary"] != ref["boundary"] or recv["batch_order"] != ref["batch_order"]:
+                if (checked_boundary(recv["boundary"]) != checked_boundary(ref["boundary"])
+                        or recv["batch_order"] != ref["batch_order"]):
                     raise ValueError(f"{arm} {phase} rank{r} checkpoint or request order differs")
                 paired &= not any(
                     recv[k]

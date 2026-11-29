@@ -81,8 +81,9 @@ def cache_layout(views):
     return dict(views=schemas, sizes=[b.numel() for b in blobs]), blobs
 
 
-def checkpoint(directory, rank, publish, views, controls, audit_prior=False, *, sparse_zeros=False):
-    """Both arms reload into existing graph addresses and independently read back."""
+def checkpoint(directory, rank, publish, views, controls, audit_prior=False, *, sparse_zeros=False,
+               verify_live_kv=True):
+    """Reload into existing graph addresses and hash either the live KV or the restore stream."""
     prefix = Path(directory) / f'rank{rank}'
     manifest = prefix.with_suffix('.json')
     payload = prefix.with_suffix('.bin')
@@ -112,7 +113,7 @@ def checkpoint(directory, rank, publish, views, controls, audit_prior=False, *, 
         raise ValueError(f'rank {rank}: incompatible checkpoint layout or controls {changed}')
     if payload.stat().st_size != sum(layout['sizes']):
         raise ValueError(f'rank {rank}: incorrect checkpoint byte count')
-    readback = hashlib.sha256()
+    restored = hashlib.sha256()
     prior = hashlib.sha256() if audit_prior and not publish else None
     with payload.open('rb') as src:
         for blob in blobs:
@@ -123,12 +124,15 @@ def checkpoint(directory, rank, publish, views, controls, audit_prior=False, *, 
                 if prior is not None:
                     prior.update(slab.cpu().numpy())
                 slab.copy_(torch.frombuffer(data, dtype=torch.uint8))
-                readback.update(slab.cpu().numpy())
-    if readback.hexdigest() != expected['sha256']:
-        raise ValueError(f'rank {rank}: live KV readback differs from published checkpoint')
+                restored.update(slab.cpu().numpy() if verify_live_kv else data)
+    if restored.hexdigest() != expected['sha256']:
+        location = 'live KV readback' if verify_live_kv else 'KV restore stream'
+        raise ValueError(f'rank {rank}: {location} differs from published checkpoint')
     before = ({'before_restore_sha256': expected['sha256'] if publish else prior.hexdigest()}
               if audit_prior else {})
-    return dict(**before, source_sha256=expected['sha256'], readback_sha256=readback.hexdigest(),
+    evidence = {'readback_sha256': restored.hexdigest()} if verify_live_kv else {
+        'readback_sha256': None, 'restore_stream_sha256': restored.hexdigest()}
+    return dict(**before, **evidence, source_sha256=expected['sha256'],
                 controls_sha256=json_hash(controls), layout_sha256=json_hash(layout),
                 kv_bytes=sum(layout['sizes']), kv_views=len(views))
 

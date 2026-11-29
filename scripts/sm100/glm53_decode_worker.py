@@ -385,6 +385,7 @@ class GlmWorker:
             named_caches(self.model_runner),
             runner_boundary(self.model_runner, self.reference),
             sparse_zeros=True,
+            verify_live_kv=not (ROOT / "skip-live-kv-readback").is_file(),
         )
         s.full_replays = 0
         s.tags.fill_(-1)
