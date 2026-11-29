@@ -15,6 +15,8 @@ GLM-5.3 FP4 MoE / FP8 UE8M0，TP8/EP8，每源 rank 128 个独立流，全局 1,
 
 ## 执行
 
+已领取或已完成的作业沿用其原始 revision。以下启动包供下次新作业使用。启动器设置 `VLLM_DEEP_GEMM_WARMUP=skip`，同一节点、账号和工具链的后续作业可复用 DeepGEMM 编译缓存。每个新进程仍装载本 rank 的 GC 权重，在实际 batch 上完成两次 CUDA Graph 预热后再计时。
+
 在 `e01-cn-il24rbk1805` 节点的持久 bash 会话执行下段。只使用调度器分配的八卡，保留掩码。每臂启动前，启动器在锁内连续两次检查八卡的进程、设备句柄、显存和利用率。任一卡在用就等待。确认同任务是否已有运行中的 job，有则继续跟踪原 job。执行者只负责运行、汇总与回执，允许修复保持语义的编译错误，回执随附编译日志和最小 diff。运行错误保留现场并回报。
 
 ~~~bash
@@ -40,8 +42,8 @@ if [[ -z $token ]]; then
 fi
 test -n "$token" || { echo '需要节点已有的 GitHub 下载与回执身份'; exit 2; }
 export GH_TOKEN=$token
-blob=d38217c52d128d46aee76628131730d35ca1ba16
-revision=12a62392dfd05cfbb4a1f8617c4d1f62c99265ca
+blob=5936ae6116cf66d627d8b6e88f23c485c22181b8
+revision=c060b147893753105ee42d1e25fde11872426265
 cd "$job"
 printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
   curl -fsS --retry 3 --connect-timeout 10 --max-time 90 -H @- \
@@ -52,7 +54,7 @@ import base64, hashlib, json, pathlib, sys
 data = json.loads(pathlib.Path("bundle.json").read_text())
 assert data["encoding"] == "base64" and data["sha"] == sys.argv[1]
 payload = base64.b64decode(data["content"])
-assert hashlib.sha256(payload).hexdigest() == "4b1938297e18cc7e9c4882d2beb1f65364bb89d960d49f415c4bf68b5d4eed04"
+assert hashlib.sha256(payload).hexdigest() == "3612ddb90a41055a9af45bdb28ca54992033506c4de6ec096f0702ad105c6047"
 pathlib.Path("executor.tar.gz").write_bytes(payload)
 PY
 tar xzf executor.tar.gz -C "$job/repo"
