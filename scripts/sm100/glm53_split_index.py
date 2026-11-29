@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -25,6 +26,11 @@ def stage(root, source):
     if receipt["exit_code"] or receipt["complete_arms"] != ["vanilla", "rr", "eco8", "eco12"]:
         raise ValueError("expected completed four-arm BS128 reference")
     inventory = {r["path"]: r["sha256"] for r in receipt["files"]}
+    if os.getenv("GLM_SINGLETON_COUNTS") == "1":
+        previous = load(ARCHIVE.parent / "formal.split-QsWcz1zZ" / "receipt.json")
+        if previous["exit_code"] or previous["complete_arms"] != ["eco8"]:
+            raise ValueError("expected completed split-index ECO8 reference")
+        inventory.update({r["path"]: r["sha256"] for r in previous["files"]})
     for arm in ("vanilla", "rr", "eco8"):
         paths = ["result.json", *(f"{p}-rank{r}.npz" for p in ("stats", "measure") for r in range(8))]
         for item in paths:
@@ -86,6 +92,20 @@ def sample_times(folder, layer):
                 row.update(dispatch_to_singletons_sent_us=(staged-int(c[0]))/1000,
                            graph_to_replica_push_begin_us=(begin-graph)/1000,
                            graph_to_replica_push_end_us=(end-graph)/1000)
+            # Pair the receiving warp's count acquisition with its own first fixed-token TMA.
+            acquired = {tuple(map(int, e[3:7])): (int(e[1]) << 32) | int(e[0])
+                        for e in events[events[:, 2] == 16]}
+            if len(acquired) != np.count_nonzero(events[:, 2] == 16):
+                raise ValueError(f"duplicate singleton count acquisition in {path.name}")
+            if acquired:
+                first_pulls = [(int(e[1]) << 32 | int(e[0]), acquired[tuple(map(int, e[3:7]))])
+                               for e in events[events[:, 2] == 10] if tuple(map(int, e[3:7])) in acquired]
+                if len(first_pulls) != len(acquired) or any(p < a for p, a in first_pulls):
+                    raise ValueError(f"unpaired singleton count acquisition in {path.name}")
+                issued, seen = min(first_pulls)
+                row.update(dispatch_to_fixed_counts_seen_us=(seen-int(c[0]))/1000,
+                           fixed_counts_seen_to_its_pull_us=(issued-seen)/1000,
+                           dispatch_to_first_fixed_pull_us=(issued-int(c[0]))/1000)
             rows.append(row)
     return rows
 
@@ -115,7 +135,7 @@ def report(root, source):
                 if not np.array_equal(a["clocks"][..., 17:20], b["clocks"][..., 17:20]):
                     mismatch.append(f"{name}: auction or price")
     comparison = {}
-    for label, folder, arm in (("rr", source, "rr"), ("before", source, "eco8"), ("after", root, "eco8")):
+    for label, folder, arm in (("vanilla", source, "vanilla"), ("rr", source, "rr"), ("before", source, "eco8"), ("after", root, "eco8")):
         clocks = []
         for r in range(8):
             with np.load(folder/arm/f"measure-rank{r}.npz") as z:
@@ -127,6 +147,7 @@ def report(root, source):
             start = np.minimum(start, c[..., 15])
         slow = (c[..., 13]-start).argmax(-1)[..., None]
         phases["slow_rank_dispatch_to_first_pull_us"] = np.take_along_axis(c[..., 2]-c[..., 0], slow, 2).mean()/1000
+        phases["peak_routed_us"] = np.where(c[..., 4] > 0, c[..., 7] - c[..., 4], 0).max(2).mean()/1000
         graph = (c[..., 13] - start).max(2) / 1000
         phases["moe_us_by_50_steps"] = graph.reshape(20, 50, 75).mean((1, 2)).tolist()
         comparison[label] = phases
@@ -159,7 +180,18 @@ def report(root, source):
         if {e["pid"] for e in ev if e["name"] == "replica index push"} != set(range(8)):
             raise ValueError("missing split sender evidence")
         absolute = load(Path(str(stem)+".absolute.perfetto.json"))["traceEvents"]
-        verified[layer] = verify_pulls(absolute, placement[layer-3], np.stack(samples[layer]))
+        routes = np.stack(samples[layer])
+        verified[layer] = verify_pulls(absolute, placement[layer-3], routes)
+        if os.getenv("GLM_SINGLETON_COUNTS") == "1":
+            physical = placement[layer-3]
+            owners = {expert: set(np.where(physical == expert)[0]) for expert in np.unique(physical)}
+            active = set(np.unique(routes))
+            expected = {r for r, slots in enumerate(physical)
+                        if any(len(owners[e]) == 1 and e in active for e in slots)}
+            actual = {row["rank"] for row in comparison["sampled_rank_timings"][layer]["after"]
+                      if "fixed_counts_seen_to_its_pull_us" in row}
+            if actual != expected:
+                raise ValueError(f"missing or spurious first singleton pulls on layer {layer}: {actual} vs {expected}")
     comparison["sampled_source_indices_verified"] = verified
     comparison["reference_native_match"] = bool(candidate["full_native_match"])
     comparison["workload_differences"] = mismatch

@@ -1,0 +1,306 @@
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 70462d2..a4f6470 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -122,6 +122,7 @@ from ..scheduler.gc_moe import (
+     GCBlockPhase,
+     TASK_EMPTY_CONSUMERS,
+     advance_expert,
++    fixed_source_count,
+     release_task_info,
+     schedule_tasks,
+ )
+@@ -586,6 +587,33 @@ class GCMoERoleKernel:
+                                    rank_idx * Uint32(self.local_experts) + slot_idx])
+         return total
+ 
++    @cute.jit
++    def _eco_prepare_pull(self, signals, rank_idx, epoch, num_fixed, token_idx, lane,
++                          expert_counts, source_counts, next_fixed, fixed_tokens, plan_loaded):
++        # Pool blocks use the existing compact slot order. Materialize only the
++        # prefix needed by THIS warp's token; a later slot cannot hold it up.
++        while next_fixed < num_fixed and token_idx >= fixed_tokens:
++            lane_total = Uint32(0)
++            for wave in cutlass.range_constexpr((self.num_ranks + 31) // 32):
++                source = Uint32(wave * 32) + lane
++                count = Uint32(0)
++                if source < Uint32(self.num_ranks):
++                    count = fixed_source_count(signals.iterator, epoch, source, next_fixed,
++                                               self.num_ranks, self.local_experts)
++                source_counts[wave] = count
++                lane_total += count
++            total = cute.arch.warp_redux_sync(lane_total, 'add')
++            for wave in cutlass.range_constexpr((self.local_experts + 31) // 32):
++                if Uint32(wave * 32) + lane == next_fixed:
++                    expert_counts[wave] = total
++            fixed_tokens += total
++            next_fixed += Uint32(1)
++        if plan_loaded == Uint32(0) and token_idx >= fixed_tokens:
++            if num_fixed < Uint32(self.local_experts):
++                self._eco_load_plan(signals, rank_idx, epoch, num_fixed, expert_counts, lane)
++            plan_loaded = Uint32(1)
++        return next_fixed, fixed_tokens, plan_loaded
++
+     @cute.jit
+     def _eco_load_plan(self, signals: cute.Tensor, rank_idx: Uint32, epoch: Uint32,
+                        num_fixed: Uint32, expert_counts: cute.Tensor, lane: Uint32) -> None:
+@@ -930,22 +958,28 @@ class GCMoERoleKernel:
+                     # makes this plain store visible; role3 never polls it
+                     # concurrently with this dispatch.
+                     signals[SIGNAL_OFFSETS['role3_epoch'] // 4] = parity + Uint32(1)
+-                retired_sum = signals.iterator + \
+-                    SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
+-                    retired * Uint32(self.local_experts * 2)
+-                for retired_iter in cutlass.range(
+-                        Uint32(tid), Uint32(self.local_experts),
+-                        self.dispatch_warps * 32, unroll_full=True):
+-                    st_global_u64(
+-                        retired_sum + Uint32(retired_iter) * Uint32(2), Uint64(0))
+-                retired_recv = signals.iterator + \
+-                    SIGNAL_OFFSETS['expert_recv_count'] // 4 + \
+-                    retired * Uint32(self.num_ranks * self.local_experts * 2)
+-                for retired_iter in cutlass.range(
+-                        Uint32(tid), Uint32(self.num_ranks * self.local_experts),
+-                        self.dispatch_warps * 32, unroll_full=True):
+-                    st_global_u64(
+-                        retired_recv + Uint32(retired_iter) * Uint32(2), Uint64(0))
++                if cutlass.const_expr(self.eco):
++                    if tid == Uint32(0):
++                        fixed = Uint32(tensor_maps[self.eco_num_fixed_words + rank_idx])
++                        descriptor = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + gen * Uint32(self.local_experts * 2)
++                        st_release_gpu_u64(descriptor, (Uint64(parity + Uint32(1)) << 32) | Uint64(fixed))
++                else:
++                    retired_sum = signals.iterator + \
++                        SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
++                        retired * Uint32(self.local_experts * 2)
++                    for retired_iter in cutlass.range(
++                            Uint32(tid), Uint32(self.local_experts),
++                            self.dispatch_warps * 32, unroll_full=True):
++                        st_global_u64(
++                            retired_sum + Uint32(retired_iter) * Uint32(2), Uint64(0))
++                    retired_recv = signals.iterator + \
++                        SIGNAL_OFFSETS['expert_recv_count'] // 4 + \
++                        retired * Uint32(self.num_ranks * self.local_experts * 2)
++                    for retired_iter in cutlass.range(
++                            Uint32(tid), Uint32(self.num_ranks * self.local_experts),
++                            self.dispatch_warps * 32, unroll_full=True):
++                        st_global_u64(
++                            retired_recv + Uint32(retired_iter) * Uint32(2), Uint64(0))
+             recv_ptr = signals.iterator + SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
+                 gen * Uint32(self.local_experts * 2)
+             send_ptr = signals.iterator + SIGNAL_OFFSETS['expert_send_count'] // 4
+@@ -1058,18 +1092,28 @@ class GCMoERoleKernel:
+                     if cutlass.const_expr(self.trace_offset != 0):
+                         st_global_u64(signals.iterator + self.trace_offset // 4 + 21 * 2, read_globaltimer())
+                     st_release_gpu_u64(signals.iterator + self.index_staged // 4, Uint64(epoch) + Uint64(1))
+-                # The existing peer join now orders only singleton index writes.
+-                if block == 0 and tid < self.num_ranks:
+-                    dst_base = mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks)
+-                    ready = cute.make_ptr(Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
+-                                          Uint64(gen * Uint32(self.local_experts * 8)),
+-                                          cute.AddressSpace.gmem, assumed_align=8)
+-                    fence_acq_rel_sys()
+-                    atom_sys_add_u64(ready, Uint64(1))
+-                if lane == 0:
+-                    while ld_acquire_sys_u64(recv_ptr) != Uint64(self.num_ranks):
+-                        pass
+-                cute.arch.sync_warp()
++                # A single release carries both the count (including zero) and
++                # visibility of this source's completed singleton index stores.
++                # Per-source epoch words are overwritten, never reset remotely.
++                for owner_iter in cutlass.range(
++                        (physical_warp * Uint32(self.dispatch_sms) + block) * Uint32(32) + lane,
++                        Uint32(self.num_ranks * self.local_experts),
++                        self.dispatch_sms * self.dispatch_warps * 32, unroll_full=True):
++                    owner = Uint32(owner_iter)
++                    dest_rank = owner // Uint32(self.local_experts)
++                    slot = owner % Uint32(self.local_experts)
++                    nfixed = Uint32(tensor_maps[self.eco_num_fixed_words + dest_rank])
++                    if slot < nfixed or (slot == Uint32(0) and nfixed == Uint32(0)):
++                        count = Uint32(0)
++                        if slot < nfixed:
++                            logical = Uint32(tensor_maps[self.eco_phy2log_words + owner])
++                            count = Uint32(ld_global_u64(send_ptr + logical * Uint32(2)))
++                        address = ((gen * Uint32(self.num_ranks) + rank_idx) *
++                                   Uint32(self.local_experts) + slot)
++                        dest = mapped_peer_base(peer_ptrs, dest_rank, self.num_ranks)
++                        word = cute.make_ptr(Uint64, dest + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
++                                             Uint64(address) * Uint64(8), cute.AddressSpace.gmem, assumed_align=8)
++                        st_release_sys_u64(word, (Uint64(parity + Uint32(1)) << 32) | Uint64(count))
+             else:
+                 if block == 0:
+                     for expert_iter in cutlass.range(
+@@ -1124,31 +1168,24 @@ class GCMoERoleKernel:
+             eco_epoch = Uint32(0)
+             eco_tag = Uint32(0)
+             eco_num_fixed = Uint32(0)
++            next_fixed = Uint32(0)
+             eco_fixed_tokens = Uint32(0)
+             eco_plan_loaded = Uint32(0)
+             if cutlass.const_expr(self.eco):
+                 eco_epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)
+                 eco_num_fixed = Uint32(tensor_maps[self.eco_num_fixed_words + rank_idx])
+                 eco_tag = (eco_epoch // Uint32(2)) % Uint32(3) + Uint32(1)
+-                # Single-copy slot totals: the plan CTA's sums of every source's row, released with eco_counts_ready
+-                if lane == Uint32(0):
+-                    while ld_acquire_gpu_u32(signals.iterator + (self.eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) //
+-                                             4) != eco_epoch + Uint32(1):
+-                        pass
+-                cute.arch.sync_warp()
+-                if cutlass.const_expr(self.eco_trace):
+-                    if tid == Uint32(0):
+-                        self._eco_trace(signals, 32, 0)
+-                lane_tokens = Uint32(0)
+-                for wave in cutlass.range_constexpr(
+-                        (self.local_experts + 31) // 32):
+-                    slot_idx = Uint32(wave * 32) + lane
+-                    total = Uint32(0)
+-                    if slot_idx < eco_num_fixed:
+-                        total = Uint32(signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_slot_count']) // 4 + slot_idx])
+-                    expert_counts[wave] = total
+-                    lane_tokens += total
+-                eco_fixed_tokens = cute.arch.warp_redux_sync(lane_tokens, 'add')
++                for wave in cutlass.range_constexpr((self.local_experts + 31) // 32):
++                    expert_counts[wave] = Uint32(0)
++                if eco_num_fixed == Uint32(0):
++                    # A replica-only destination still joins every source before
++                    # reusing the previous call's combine storage.
++                    for wave in cutlass.range_constexpr((self.num_ranks + 31) // 32):
++                        source = Uint32(wave * 32) + lane
++                        if source < Uint32(self.num_ranks):
++                            fixed_source_count(signals.iterator, eco_epoch, source, Uint32(0),
++                                               self.num_ranks, self.local_experts)
++                    cute.arch.sync_warp()
+             else:
+                 for wave in cutlass.range_constexpr(
+                         (self.local_experts + 31) // 32):
+@@ -1198,9 +1235,9 @@ class GCMoERoleKernel:
+             stored_rank_count = cute.make_rmem_tensor((rank_waves,), Uint32)
+             # ECO: the cursor enters the replica slots (after every single-copy token) only with the plan
+             if cutlass.const_expr(self.eco):
+-                if eco_plan_loaded == Uint32(0) and token_idx >= eco_fixed_tokens:
+-                    self._eco_load_plan(signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, lane)
+-                    eco_plan_loaded = Uint32(1)
++                next_fixed, eco_fixed_tokens, eco_plan_loaded = self._eco_prepare_pull(
++                    signals, rank_idx, eco_epoch, eco_num_fixed, token_idx, lane, expert_counts,
++                    stored_rank_count, next_fixed, eco_fixed_tokens, eco_plan_loaded)
+             current_expert, expert_start, expert_end, pool_block_offset = \
+                 advance_expert(
+                     expert_counts, token_idx, current_expert, expert_start,
+@@ -1214,18 +1251,24 @@ class GCMoERoleKernel:
+                         cached_rank_expert = current_expert
+                         # Per-source counts of the slot's logical expert; a replica slot pulls its quota span
+                         # of the expert's canonical (min-peeled) order
+-                        slot_expert = Uint32(phy2log_smem[Uint32(current_expert)])
+                         eco_peel_start = Uint32(0)
+                         if Uint32(current_expert) >= eco_num_fixed:
++                            slot_expert = Uint32(phy2log_smem[Uint32(current_expert)])
+                             eco_peel_start = Uint32(signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_quota_start']) // 4 +
+                                                             rank_idx * Uint32(self.local_experts) +
+                                                             Uint32(current_expert)])
+-                        for wave in cutlass.range_constexpr(rank_waves):
+-                            source_rank = Uint32(wave * 32) + lane
+-                            stored_rank_count[wave] = Uint32(0)
+-                            if source_rank < Uint32(self.num_ranks):
+-                                stored_rank_count[wave] = self._eco_table_count(
+-                                    signals, gen, source_rank, slot_expert, eco_tag)
++                            for wave in cutlass.range_constexpr(rank_waves):
++                                source_rank = Uint32(wave * 32) + lane
++                                stored_rank_count[wave] = Uint32(0)
++                                if source_rank < Uint32(self.num_ranks):
++                                    stored_rank_count[wave] = self._eco_table_count(
++                                        signals, gen, source_rank, slot_expert, eco_tag)
++                    if cutlass.const_expr(self.trace_capacity > 0):
++                        if (token_idx == block * Uint32(self.dispatch_warps) + physical_warp and
++                                Uint32(current_expert) < eco_num_fixed):
++                            if elect_one_sync():
++                                self._event(signals, read_globaltimer(), 16, block, physical_warp,
++                                            token_idx, current_expert, 0, 0, 0)
+                 received = expert_end - expert_start
+                 pull_token = token_idx - expert_start
+                 pool_block = pool_block_offset + pull_token // self.block_m
+@@ -1476,9 +1519,9 @@ class GCMoERoleKernel:
+                 cute.arch.sync_warp()
+                 token_idx += Uint32(self.dispatch_sms * self.dispatch_warps)
+                 if cutlass.const_expr(self.eco):
+-                    if eco_plan_loaded == Uint32(0) and token_idx >= eco_fixed_tokens:
+-                        self._eco_load_plan(signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, lane)
+-                        eco_plan_loaded = Uint32(1)
++                    next_fixed, eco_fixed_tokens, eco_plan_loaded = self._eco_prepare_pull(
++                        signals, rank_idx, eco_epoch, eco_num_fixed, token_idx, lane, expert_counts,
++                        stored_rank_count, next_fixed, eco_fixed_tokens, eco_plan_loaded)
+                 current_expert, expert_start, expert_end, pool_block_offset = \
+                     advance_expert(
+                         expert_counts, token_idx, current_expert, expert_start,
+diff --git a/gc_moe/scheduler/gc_moe.py b/gc_moe/scheduler/gc_moe.py
+index 2df772d..addf26a 100644
+--- a/gc_moe/scheduler/gc_moe.py
++++ b/gc_moe/scheduler/gc_moe.py
+@@ -18,6 +18,7 @@ from ..layout.gc_moe import ECO_SIGNAL_OFFSETS, SIGNAL_OFFSETS
+ from ..ptx.ld_st import (
+     atom_add_u64,
+     ld_acquire_gpu_u32,
++    ld_acquire_gpu_u64,
+     ld_volatile_u32,
+     red_global_max_u64,
+     red_global_min_u64,
+@@ -232,6 +233,17 @@ def eco_trace_ring_point(signals: cute.Pointer, field: cutlass.Constexpr, block:
+                 st_global_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_trace_ring']) // 4 + entry * Uint32(8) + field, elapsed)
+ 
+ 
++@cute.jit
++def fixed_source_count(signals, epoch, source, slot,
++                       ranks: cutlass.Constexpr, slots: cutlass.Constexpr):
++    entry = (((epoch & Uint32(1)) * Uint32(ranks) + source) * Uint32(slots) + slot)
++    ptr = signals + SIGNAL_OFFSETS['expert_recv_count'] // 4 + entry * Uint32(2)
++    word = ld_acquire_sys_u64(ptr)
++    while Uint32(word >> 32) != epoch + Uint32(1):
++        word = ld_acquire_sys_u64(ptr)
++    return Uint32(word)
++
++
+ @cute.jit
+ def eco_load_replicas(signals: cute.Pointer, rank_idx: Uint32, epoch: Uint32,
+                       num_fixed: Uint32, expert_counts: cute.Tensor, lane: Int32,
+@@ -283,7 +295,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+ ) -> None:
+     """Publish shared and interleaved routed tasks, then the end sentinel.
+ 
+-    ECO: the single-copy slots (published by role1 after the rank barrier) are scheduled first; a claim beyond
++    ECO: single-copy slots consume the epoch-tagged source counts published by dispatch; a claim beyond
+     them waits for the plan role and extends the routed total with the replica slots' quotas."""
+     shared_m_blocks = (num_tokens + Uint32(block_m - 1)) // \
+         Uint32(block_m)
+@@ -314,18 +326,22 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
+     eco_plan_loaded = Uint32(0)
+     if cutlass.const_expr(eco):
+         eco_epoch = ld_volatile_u32(signals + SIGNAL_OFFSETS['recv_parity'] // 4)
+-        while ld_acquire_gpu_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) // 4) != eco_epoch + Uint32(1):
+-            pass
++        descriptor = ld_acquire_gpu_u64(recv_ptr)
++        while Uint32(descriptor >> 32) != eco_epoch + Uint32(1):
++            descriptor = ld_acquire_gpu_u64(recv_ptr)
++        eco_num_fixed = Uint32(descriptor)
++        if eco_num_fixed == Uint32(local_experts):
++            eco_plan_loaded = Uint32(1)
++        for wave in cutlass.range_constexpr((local_experts + 31) // 32):
++            slot_idx = Uint32(wave * 32 + lane)
++            total = Uint32(0)
++            if slot_idx < eco_num_fixed or (slot_idx == Uint32(0) and eco_num_fixed == Uint32(0)):
++                for source in cutlass.range_constexpr(num_ranks):
++                    total += fixed_source_count(signals, eco_epoch, Uint32(source), slot_idx,
++                                                num_ranks, local_experts)
++            expert_counts[wave] = total
+         eco_trace_point(signals, 10, False, eco_trace, eco_base)
+         eco_trace_ring_point(signals, 4, block, eco_trace, eco_base)
+-        eco_num_fixed = ld_volatile_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_num_fixed']) // 4)
+-        for wave in cutlass.range_constexpr(
+-                (local_experts + 31) // 32):
+-            slot_idx = Uint32(wave * 32 + lane)
+-            expert_counts[wave] = Uint32(0)
+-            if slot_idx < eco_num_fixed:
+-                expert_counts[wave] = ld_volatile_u32(
+-                    signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_slot_count']) // 4 + slot_idx)
+     else:
+         for wave in cutlass.range_constexpr(
+                 (local_experts + 31) // 32):

@@ -48,6 +48,9 @@ tar -xzf scripts/sm100/bruce-af5a7a7.tar.gz -C "$root/upstream"
 if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_split_index.patch")
 fi
+if [[ ${GLM_SINGLETON_COUNTS:-0} == 1 ]]; then
+  (cd "$root/upstream" && git apply --no-index "$repo/scripts/sm100/bruce_sm100_singleton_counts.patch")
+fi
 cp -R source/gc_moe/eplb "$root/upstream/gc_moe/"
 cp source/gc_moe/eco/meta_sm{90,100}.py "$root/upstream/gc_moe/eco/"
 blib=$("$base" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')

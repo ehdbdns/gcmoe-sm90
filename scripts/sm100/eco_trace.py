@@ -69,6 +69,11 @@ def absolute(rows, rank, stamp, common, split_index=False):
     for row in rows.view(np.uint32):
         lo, hi, kind, cta, warp, seq, slot, m, n, valid, sm, source_index = map(int, row)
         now = (hi << 32) | lo
+        if kind == 16:
+            events.append(dict(ph="i", s="t", pid=rank, tid=f"dispatch CTA {cta} warp {warp}",
+                               name="singleton counts acquired", ts=stamp(now),
+                               args={**common, "slot": slot, "token_cursor": seq, "cta": cta, "warp": warp}))
+            continue
         if kind == 12:
             events.append(dict(ph="i", s="t", pid=rank, tid="ready", name="M block ready", ts=stamp(now),
                                args={**common, "slot": slot, "m_block": m, "pool_block": n, "valid_m": valid,

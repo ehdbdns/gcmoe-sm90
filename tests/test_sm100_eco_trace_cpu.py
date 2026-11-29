@@ -9,10 +9,28 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/sm100"))
 from eco_trace import absolute, export, metrics
-from glm53_split_index import verify_pulls
+from glm53_split_index import sample_times, verify_pulls
 
 
 class TestTrace(unittest.TestCase):
+    def test_first_singleton_pull_uses_its_own_warp_timestamp(self):
+        def event(t, kind, warp):
+            return [t, 0, kind, 1, warp, warp, 2, 0, 0, 0, 0, 0]
+
+        rows = np.array([event(120, 16, 0), event(160, 16, 1), event(180, 10, 0),
+                         event(170, 10, 1), event(200, 12, 0)], np.uint32)
+        marks = absolute(rows[:2], 0, float, {})
+        self.assertEqual([e["name"] for e in marks], ["singleton counts acquired"] * 2)
+        clocks = np.zeros(21, np.int64)
+        clocks[[0, 1, 15, 2, 3, 4, 13]] = [100, 105, 110, 170, 280, 230, 440]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rank in range(8):
+                np.savez(root / f"step0002-layer08-rank{rank}.npz", clocks=clocks, events=rows)
+            for row in sample_times(root, 8):
+                self.assertEqual(row["fixed_counts_seen_to_its_pull_us"], 0.010)
+                self.assertEqual(row["dispatch_to_first_fixed_pull_us"], 0.070)
+
     def test_absolute(self):
         # The leader issues one cluster MMA, and two CTAs complete the two N tiles.
         rows = np.array([[15, 0, 1, 0, 2, 3, 4, 5, 6, 7, 30, 0],
