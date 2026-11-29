@@ -192,6 +192,11 @@ def export(folder, prefix, *, check_quota=True):
             blocks = (counts + bm - 1) // bm
             common = dict(rank=rank, step=step, layer=layer, tokens=int(counts.sum()), m_blocks=int(blocks.sum()))
             graph = min(clocks[i] for i in ((0, 1, 15) if eco else (0, 1)))
+            if "gate_start_ns" in sample:
+                first_gate = int(sample["gate_start_ns"].item())
+                graph = min(graph, first_gate)
+                overview.append(dict(ph="i", s="t", pid=rank, tid="admission",
+                                     name="first admission thread entered", ts=stamp(first_gate), args=common))
             finish = clocks[13]
             stamp(graph)
             stamp(finish)

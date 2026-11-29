@@ -159,6 +159,8 @@ def sample_times(folder, layer, *, eco=True, placement=None, dispatch_counts=Fal
         with np.load(path) as raw:
             c = raw["clocks"]
             graph = min(int(c[i]) for i in ((0, 1, 15) if eco else (0, 1)))
+            if "gate_start_ns" in raw:
+                graph = min(graph, int(raw["gate_start_ns"].item()))
             events = raw["events"].view(np.uint32)
             ready = events[events[:, 2] == 12]
             if not len(ready):

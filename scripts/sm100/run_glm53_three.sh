@@ -61,6 +61,10 @@ performance_pair=0
 if [[ ${GLM_PEAK_TWO:-0} == 1 || ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
 if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
+  if [[ ${GLM_ORDERED_START:-0} == 1 ]]; then
+    apply_gc_patch "$root/eco-upstream" ordered_start
+    export GC_MOE_SM100_ORDERED_START=1
+  fi
 elif [[ ${GLM_DISPATCH_PAIR:-0} == 1 ]]; then
   cp -R "$root/eco-upstream" "$root/dispatch-upstream"
   apply_gc_patch "$root/dispatch-upstream" dispatch_counts

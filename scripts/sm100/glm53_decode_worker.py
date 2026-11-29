@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, PEAK_TWO, PERFORMANCE_PAIR, SOURCE
+from glm53_matrix import BS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -124,6 +124,8 @@ class Decode:
             self.ref_w = torch.zeros(shape, device="cuda", dtype=torch.float32)
         self.recv = torch.empty((STEPS + 1, 75, self.slots), dtype=torch.int32, device="cuda")
         self.clocks = torch.empty((STEPS + 1, 75, 21), dtype=torch.int64, device="cuda")
+        if ORDERED_START:
+            self.gate_starts = torch.empty((STEPS + 1, 75), dtype=torch.int64, device="cuda")
         self.quota = torch.empty_like(self.recv) if ARM == "eco" and not PERFORMANCE_PAIR else None
         self.rows = torch.arange(SOURCE, device="cuda")
         tile_rows = self.rows.remainder(self.bm)
@@ -151,7 +153,7 @@ class Decode:
     def wrapper(self, mlp, layer):
         from gc_moe import fp8_fp4_gc_moe
         from gc_moe.eco.measurement import HEADER, snapshot
-        from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS
+        from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS, SIGNAL_OFFSETS
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
             grouped_topk,
         )
@@ -225,6 +227,9 @@ class Decode:
             )
             head = buf.trace_header[: HEADER * 8].view(torch.int64)
             counts = buf.trace_header[HEADER * 8 :].view(torch.int32)[: self.slots]
+            if ORDERED_START:
+                gate_start = buf.buffer.narrow(0, SIGNAL_OFFSETS["first_gate_ns"], 8).view(torch.int64)
+                self.gate_starts[:, col].index_copy_(0, idx, gate_start)
             self.clocks[:, col].index_copy_(0, idx, head[:21].unsqueeze(0))
             self.recv[:, col].index_copy_(0, idx, counts.unsqueeze(0))
             if not PERFORMANCE_PAIR:
@@ -235,6 +240,8 @@ class Decode:
                 self.quota[:, col].index_copy_(0, idx, quotas.unsqueeze(0))
             if layer in SAMPLE and torch.cuda.is_current_stream_capturing():
                 self.samples[layer] = snapshot(buf)
+                if ORDERED_START:
+                    self.samples[layer]["gate_start_ns"] = gate_start.clone()
             if layer == 77:
                 self.pos.add_(self.on)
             if local:
@@ -388,6 +395,15 @@ class GlmWorker:
         torch.cuda.synchronize()
         return True
 
+    def glm_check_start(self):
+        from glm53_ordered_start import check_order
+
+        # First existing statistics step, before committing the node to 2,000 steps.
+        s = STATE
+        if self.phase != "stats" or s.pos.item() != 1:
+            raise ValueError("expected first full statistics replay")
+        return check_order(s.clocks[0].cpu().numpy(), s.gate_starts[0].cpu().numpy())
+
     def glm_profile(self, start):
         from eco_trace import ProfileWindow, save_sample
 
@@ -421,6 +437,8 @@ class GlmWorker:
             if phase == "measure":
                 clocks = s.clocks[:-1].cpu().numpy()
                 extra = {}
+                if ORDERED_START:
+                    extra["gate_start_ns"] = s.gate_starts[:-1].cpu().numpy()
                 if PEAK_TWO:
                     from glm53_peak_repair import unpack_repairs
                     extra["repairs"] = unpack_repairs(clocks)

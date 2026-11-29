@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_PEAK_TWO GLM_DISPATCH_PAIR GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GC_MOE_SM100_ORDERED_START GLM_ORDERED_START GLM_PEAK_TWO GLM_DISPATCH_PAIR GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --ordered-start ]]; then
+  [[ $# == 3 ]] || { echo "expected --ordered-start previous-dispatch-pair-results" >&2; exit 2; }
+  export GLM_ORDERED_START=1
+  set -- "$1" --peak-two "$3"
+fi
 if [[ ${2:-} == --peak-two ]]; then
   [[ $# == 3 ]] || { echo "expected --peak-two previous-dispatch-pair-results" >&2; exit 2; }
   export GLM_PEAK_TWO=1
@@ -68,7 +73,7 @@ if [[ $# == 3 && ( $2 == --resume || $2 == --eco-only ) ]]; then
 elif [[ $# == 1 ]]; then
   unset GLM_RESUME_FROM
 else
-  echo "usage: glm53_execute.sh NEW_JOB [--peak-two INPUTS | --dispatch-counts-pair INPUTS | --first-l1-pair INPUTS | --compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --slot-totals SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
+  echo "usage: glm53_execute.sh NEW_JOB [--ordered-start INPUTS | --peak-two INPUTS | --dispatch-counts-pair INPUTS | --first-l1-pair INPUTS | --compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --slot-totals SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
 fi
 results="$job/results"
 dest="$job/receipt/$(basename "$job")"

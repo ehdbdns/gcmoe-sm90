@@ -29,13 +29,15 @@ def verify_reference(root):
         raise ValueError("reference placement mismatch")
 
 
-def phase_summary(clocks, eco):
+def phase_summary(clocks, eco, gate_start=None):
     # [step, layer, rank]; all arithmetic before the rank reduction is on one device clock.
     dispatch, compute, routed, routed_end, shared, l1_end, end = (
         clocks[..., i] for i in (0, 1, 4, 7, 8, 9, 13))
     first = np.minimum(dispatch, compute)
     if eco:
         first = np.minimum(first, clocks[..., 15])
+    if gate_start is not None:
+        first = np.minimum(first, gate_start)
     span = end - first
     if (np.any(first <= 0) or np.any(shared < compute) or np.any(l1_end < shared)
             or np.any(routed < compute) or np.any(routed_end < routed) or np.any(end < routed_end)):

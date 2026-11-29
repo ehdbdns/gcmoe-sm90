@@ -1,0 +1,231 @@
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 70462d2..9d6fcf6 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -80,6 +80,7 @@ from ..ptx.ld_st import (
+     st_global_u64,
+     st_release_gpu_u64,
+     st_release_sys_u64,
++    st_release_u32,
+     st_shared_u32x4,
+     stmatrix_bf16x8_trans,
+     stmatrix_fp8x4_trans_late,
+@@ -286,7 +287,8 @@ class GCMoERoleKernel:
+                  *, role_config, combine_geometry: tuple[int, int, int] | None = None,
+                  routed_weight_linger: bool = False,
+                  eco_logical_experts: int = 0, eco_trace: bool = False,
+-                 cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0):
++                 cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0,
++                 ordered_start: bool = False):
+         if role_config.role != role or role_config.block_m != block_m:
+             raise ValueError('kernel role/block M differs from its host configuration')
+         math_stages = role_config.num_stages
+@@ -305,6 +307,7 @@ class GCMoERoleKernel:
+         self.role = role
+         self.trace_offset = trace_offset
+         self.trace_capacity = trace_capacity
++        self.ordered_start = ordered_start
+         # ECO online split: `topk_idx` holds logical experts, every one of the `num_ranks * local_experts`
+         # physical slots serves one logical expert (EcoMeta), single-copy slots go first on every rank and
+         # replica slots take the quotas of the plan role (role 4)
+@@ -879,6 +882,12 @@ class GCMoERoleKernel:
+             if tid == 0:
+                 self._measurement(signals, self.role - 1, read_globaltimer(), True)
+         if cutlass.const_expr(self.role == 1):
++            if cutlass.const_expr(self.ordered_start):
++                if block == 0 and tid == 0:
++                    # Publish the existing finalize epoch as the first dispatch work.
++                    epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4)
++                    st_release_u32(signals.iterator + SIGNAL_OFFSETS['role3_epoch'] // 4,
++                                   epoch + Uint32(1), False)
+             if cutlass.const_expr(self.eco_trace):
+                 if tid == 0:
+                     self._eco_trace(signals, 0, 1)
+@@ -929,7 +938,8 @@ class GCMoERoleKernel:
+                     # The normal role1 -> role3 graph completion dependency
+                     # makes this plain store visible; role3 never polls it
+                     # concurrently with this dispatch.
+-                    signals[SIGNAL_OFFSETS['role3_epoch'] // 4] = parity + Uint32(1)
++                    if cutlass.const_expr(not self.ordered_start):
++                        signals[SIGNAL_OFFSETS['role3_epoch'] // 4] = parity + Uint32(1)
+                 retired_sum = signals.iterator + \
+                     SIGNAL_OFFSETS['expert_recv_count_sum'] // 4 + \
+                     retired * Uint32(self.local_experts * 2)
+@@ -1868,6 +1878,14 @@ class GCMoERoleKernel:
+                                 self.shared_weight_gran_k,
+                                 self.shared_experts > 0,
+                                 self.use_small_tile_path)
++                            if cutlass.const_expr(self.ordered_start):
++                                # The selected MMA warp has issued the first shared K128.
++                                # Any leader with a first shared tile may release the plan.
++                                if task_iter == 0 and k_block == 0 and task_phase == Uint32(GCBlockPhase.SharedLinear1):
++                                    with cute.arch.elect_one():
++                                        epoch = ld_volatile_u32(signals.iterator + SIGNAL_OFFSETS['role3_epoch'] // 4)
++                                        st_release_u32(signals.iterator + SIGNAL_OFFSETS['shared_mma_epoch'] // 4,
++                                                       epoch, False)
+                             data_stage = Uint32(0) if data_stage == \
+                                 Uint32(self.math_stages - 1) else data_stage + Uint32(1)
+                             data_phase ^= Uint32(data_stage == Uint32(0))
+diff --git a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+index 846a3e4..0430a99 100644
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -590,6 +590,10 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     _eco_helper = eco and os.environ.get('GC_MOE_ECO_HELPER') == '1'
+     if _eco_helper and plan_on_dispatch:
+         raise ValueError('ECO tail helper requires GC_MOE_ECO_PLAN_DISPATCH=0')
++    ordered_start = (eco and config.tokens == 128 and config.shared_experts > 0
++                     and os.environ.get('GC_MOE_SM100_ORDERED_START') == '1')
++    if ordered_start and (not plan_on_dispatch or context.primary_ctx_roles or _eco_helper):
++        raise ValueError('ordered start requires a dedicated communication-side plan SM and Green contexts')
+     dispatch_sms = context.dispatch_sms - int(plan_on_dispatch)
+     compute_sms = context.compute_sms - (2 if eco and not plan_on_dispatch else 0)
+     if dispatch_sms < 1 or compute_sms < 2:
+@@ -635,7 +639,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                            sym_buffer.num_experts - eco_logical) if eco else ()
+     trace = dict(trace_offset=sym_buffer.trace_offset if sym_buffer.trace_level else 0,
+                  trace_capacity=sym_buffer.trace_capacity)
+-    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, *trace.values())
++    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, ordered_start, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights, stats,
+                        nvlink_timeout_secs, routed_weight_linger,
+@@ -683,7 +687,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                         routed_weight_linger=routed_weight_linger,
+                         role_config=role_configs[index],
+                         combine_geometry=combine_geometry if role == 3 else None,
+-                        eco_logical_experts=eco_logical, eco_trace=False, **trace)
++                        eco_logical_experts=eco_logical, eco_trace=False, ordered_start=ordered_start, **trace)
+                     role_kernels.append(role_kernel)
+                 helper_kernel = None
+                 if _eco_helper:
+@@ -768,7 +772,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                                              unit, arch=compiler_target,
+                                              measurement_offset=trace["trace_offset"]),
+                             0,
+-                            ECO_UNIT_THREADS, 1, plan_on_dispatch))
++                            ECO_UNIT_THREADS, 1, plan_on_dispatch, ordered_start))
+                     if helper_kernel is not None:
+                         helper_cubin = compile_kernel(
+                             helper_kernel,
+diff --git a/gc_moe/layout/gc_moe.py b/gc_moe/layout/gc_moe.py
+index a11e23c..28c15e7 100644
+--- a/gc_moe/layout/gc_moe.py
++++ b/gc_moe/layout/gc_moe.py
+@@ -123,6 +123,9 @@ def _signal_offsets() -> dict[str, int]:
+         ('recv_parity', 1, 4),
+         ('role3_epoch', 1, 4),
+         ('routed_pool_blocks', 1, 4),
++        # Private rank-local words in the existing 128-byte header padding.
++        ('shared_mma_epoch', 1, 4),
++        ('first_gate_ns', 1, 8),
+         ('combine_ready_grid_idx', MAX_RANKS, 8),
+         ('expert_send_count', MAX_EXPERTS, 8),
+         ('expert_recv_count', 2 * MAX_EXPERTS, 8),
+diff --git a/gc_moe/runtime/gc_moe.py b/gc_moe/runtime/gc_moe.py
+index 625f019..42b2bf0 100644
+--- a/gc_moe/runtime/gc_moe.py
++++ b/gc_moe/runtime/gc_moe.py
+@@ -147,6 +147,7 @@ class RoleBinary:
+     threads: int
+     grid: int
+     plan_on_dispatch: bool = False
++    ordered_start: bool = False
+
+
+ class _KernelArgs:
+@@ -172,7 +173,7 @@ def _child_key(binaries: Sequence[RoleBinary], arguments: Sequence[_KernelArgs],
+         key.update(len(role_args.signature).to_bytes(4, 'little'))
+         key.update(role_args.signature)
+         key.update(hashlib.sha256(binary.cubin).digest())
+-        key.update(bytes((binary.role, binary.plan_on_dispatch)))
++        key.update(bytes((binary.role, binary.plan_on_dispatch, binary.ordered_start)))
+         key.update(binary.smem_bytes.to_bytes(8, 'little'))
+         key.update(binary.threads.to_bytes(4, 'little'))
+         key.update(binary.grid.to_bytes(4, 'little'))
+@@ -205,6 +206,39 @@ def _runtime_locked(function):
+     return locked
+
+
++# One thread on the partition of the role it will admit. Its normal completion
++# edge gates the actual downstream kernel, including its CUPTI entry. No CTA in
++# either persistent producer waits for a gate. The two-second trap bounds a
++# missing publisher on a shared node; it never admits a role on timeout.
++_WAIT_EPOCH = RoleBinary(6, b""".version 8.0
++.target sm_90
++.address_size 64
++.visible .entry gc_wait_role_epoch(.param .u64 epoch, .param .u64 signal, .param .u64 stamp) {
++    .reg .u64 base, flag, clockptr, start, now, elapsed;
++    .reg .u32 want, seen;
++    .reg .pred ready, expired, nostamp;
++    ld.param.u64 base, [epoch];
++    ld.param.u64 flag, [signal];
++    ld.param.u64 clockptr, [stamp];
++    mov.u64 start, %globaltimer;
++    setp.eq.u64 nostamp, clockptr, 0;
++    @!nostamp st.global.u64 [clockptr], start;
++    ld.acquire.gpu.global.u32 want, [base];
++    add.u32 want, want, 1;
++wait_epoch:
++    ld.acquire.gpu.global.u32 seen, [flag];
++    setp.eq.u32 ready, seen, want;
++    @ready ret;
++    mov.u64 now, %globaltimer;
++    sub.u64 elapsed, now, start;
++    setp.ge.u64 expired, elapsed, 2000000000;
++    @expired trap;
++    nanosleep.u32 32;
++    bra wait_epoch;
++}
++\0""", 0, 1, 1)
++
++
+ class _ChildGraph:
+     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
+                  arguments: Sequence[_KernelArgs], *, shared_first: bool = False):
+@@ -222,10 +256,15 @@ class _ChildGraph:
+         role_context = {1: 0, 2: 1, 3: 1, 4: 1, 5: 1}
+         roles_order = (2, 1, 4, 5, 3) if shared_first else (1, 2, 4, 5, 3)
+         order = [roles.index(role) for role in roles_order if role in roles]
++        ordered = any(b.ordered_start for b in binaries)
++        if ordered and (shared_first or roles != [1, 2, 3, 4] or not binaries[3].plan_on_dispatch):
++            raise ValueError('incompatible graph for ordered ECO start')
++        self.gate_args = []
+         try:
+             self.graph = _ok(cu.cuGraphCreate(0))
+             nodes = []
+             plan_node = None
++            dispatch_gate = None
+             for index in order:
+                 binary = binaries[index]
+                 loaded = owner._get_loaded_kernel(binary)
+@@ -250,6 +289,29 @@ class _ChildGraph:
+                 # finalize still depends on every other role.
+                 dependencies = list(nodes) if binary.role == 3 else \
+                     ([plan_node] if binary.role == 5 and plan_node is not None else [])
++                if ordered and binary.role in (2, 4):
++                    from ..layout.gc_moe import SIGNAL_OFFSETS
++                    base = arguments[0].values[0].value
++                    shared = binary.role == 4
++                    word = 'shared_mma_epoch' if shared else 'role3_epoch'
++                    gate_args = _KernelArgs([ctypes.c_void_p(base + SIGNAL_OFFSETS['recv_parity']),
++                                             ctypes.c_void_p(base + SIGNAL_OFFSETS[word]),
++                                             ctypes.c_void_p(0 if shared else base + SIGNAL_OFFSETS['first_gate_ns'])])
++                    self.gate_args.append(gate_args)
++                    gate_kernel = owner._get_loaded_kernel(_WAIT_EPOCH)
++                    self.kernels.append(gate_kernel)
++                    gate = cu.CUgraphNodeParams()
++                    gate.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
++                    gate.kernel.kern = gate_kernel.kernel
++                    gate.kernel.ctx = params.kernel.ctx
++                    gate.kernel.gridDimX = gate.kernel.gridDimY = gate.kernel.gridDimZ = 1
++                    gate.kernel.blockDimX = gate.kernel.blockDimY = gate.kernel.blockDimZ = 1
++                    gate.kernel.kernelParams = gate_args.pointer
++                    parents = [dispatch_gate] if shared else []
++                    admission = _ok(cu.cuGraphAddNode(self.graph, parents, None, len(parents), gate))
++                    if not shared:
++                        dispatch_gate = admission
++                    dependencies = [admission]
+                 node = _ok(cu.cuGraphAddNode(self.graph, dependencies, None,
+                                              len(dependencies), params))
+                 if binary.role == 4:

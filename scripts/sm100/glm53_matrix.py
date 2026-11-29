@@ -12,6 +12,7 @@ import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
+ORDERED_START = os.getenv("GLM_ORDERED_START") == "1"
 PEAK_TWO = os.getenv("GLM_PEAK_TWO") == "1"
 PERFORMANCE_PAIR = PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
 PAIR_ARMS = ("eco8", "eco8_dispatch") if DISPATCH_PAIR else ("rr", "eco8")
@@ -252,6 +253,8 @@ def arm_run(root, arm):
         "arm": arm,
         "setup": rpc("glm_setup"),
     }
+    if ORDERED_START:
+        result["start_policy"] = "dispatch_epoch_then_shared_mma_then_plan"
     if DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
@@ -318,6 +321,9 @@ def arm_run(root, arm):
                 rpc("glm_profile", True)
             if step(collect=not PERFORMANCE_PAIR) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
+            if ORDERED_START and phase == "stats" and i == 0:
+                probe = rpc("glm_check_start")
+                (folder / "first-step-order.json").write_text(json.dumps(probe, indent=2) + "\n")
             if sample:
                 rpc("glm_profile", False)
         result[phase] = rpc("glm_end")
@@ -434,6 +440,14 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         start = clocks[:, :, :, 0].copy()
         for k in [1, 15] if arm.startswith("eco") else [1]:
             start = np.minimum(start, clocks[:, :, :, k])
+        gate = None
+        if ORDERED_START:
+            from glm53_ordered_start import check_order
+            gate = np.stack([load(root, arm, "measure", r, "gate_start_ns") for r in range(8)], axis=2)
+            if gate.shape != (1000, 75, 8):
+                raise ValueError("incomplete ordered-start measurements")
+            start_order = check_order(clocks, gate, fail=False)
+            start = np.minimum(start, gate)
         span = clocks[:, :, :, 13] - start
         if not np.all(t.sum(-1) == BS * 8) or np.any(start <= 0) or np.any(span <= 0):
             raise ValueError("invalid graph timing or incomplete dispatch")
@@ -510,7 +524,9 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         if PERFORMANCE_PAIR:
             from glm53_launch_compare import phase_summary
             from glm53_split_index import sample_times
-            phases[arm] = phase_summary(clocks, arm.startswith("eco"))
+            phases[arm] = phase_summary(clocks, arm.startswith("eco"), gate)
+            if ORDERED_START:
+                phases[arm]["start_order"] = start_order
             slow = span.argmax(-1)[..., None]
             phases[arm].update(
                 replay2_rank_timings={
@@ -580,6 +596,9 @@ if __name__ == "__main__":
         if PEAK_TWO:
             from glm53_peak_repair import compare
             compare(root, Path(os.environ["GLM_SPLIT_INDEX_REFERENCE"]))
+            if ORDERED_START:
+                from glm53_ordered_start import report
+                report(root, PAIR_ARMS[0])
     elif args.action == "report":
         reduce(root, tuple(SLOT_BUDGETS) if os.getenv("GLM_SLOT_BUDGETS") == "1" else ARMS)
     else:

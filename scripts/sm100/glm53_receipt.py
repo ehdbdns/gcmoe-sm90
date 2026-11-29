@@ -81,7 +81,7 @@ def collect(root, out, rc):
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
@@ -102,7 +102,7 @@ def collect(root, out, rc):
             if not f.is_file():
                 continue
             rel = f.relative_to(root)
-            public = f.name in ("setup.json", "result.json", "memory.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
+            public = f.name in ("setup.json", "result.json", "memory.json", "first-step-order.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
             if not public and receipt.get("fairness_audit") == "skipped":
                 receipt["files"].append({"path": str(rel), "bytes": f.stat().st_size})
                 continue
