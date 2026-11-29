@@ -11,12 +11,13 @@ from pathlib import Path
 import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
+FAST_GRID = os.getenv("GLM_FAST_GRID") == "1"
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
 COUNT_FIRST = os.getenv("GLM_COUNT_FIRST") == "1"
 SHARED_PREFETCH = os.getenv("GLM_SHARED_PREFETCH") == "1"
 ORDERED_START = os.getenv("GLM_ORDERED_START") == "1"
 PEAK_TWO = os.getenv("GLM_PEAK_TWO") == "1"
-PERFORMANCE_PAIR = PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
+PERFORMANCE_PAIR = FAST_GRID or PEAK_TWO or DISPATCH_PAIR or os.getenv("GLM_FIRST_L1_PAIR") == "1"
 PAIR_ARMS = ("eco8", "eco8_dispatch") if DISPATCH_PAIR else ("rr", "eco8")
 if PEAK_TWO:
     PAIR_ARMS = ("eco8_prefetch",) if SHARED_PREFETCH else ("eco8_peak2",)
@@ -24,19 +25,25 @@ if COUNT_FIRST:
     if not (SHARED_PREFETCH and PEAK_TWO) or ORDERED_START:
         raise ValueError("count-first requires the concurrent prefetch ECO8 base")
     PAIR_ARMS = ("eco8_count_first",)
+if FAST_GRID:
+    if PEAK_TWO or DISPATCH_PAIR or SHARED_PREFETCH or ORDERED_START or COUNT_FIRST:
+        raise ValueError("select the three-arm grid independently of historical single-arm modes")
+    PAIR_ARMS = ("vanilla", "rr", "eco8")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
-if SOURCE not in (32, 64, 128):
-    raise ValueError("expected 32, 64 or 128 requests per source rank")
+if SOURCE not in ((64, 128, 256) if FAST_GRID else (32, 64, 128)):
+    raise ValueError(f"unsupported source batch {SOURCE} for this schedule")
 BS = 8 * SOURCE
 # Pinned upstream EP8 selector with GLM top-8, 256 logical experts or 264 RR slots.
-BLOCK_M = {32: 16, 64: 32, 128: 64}[SOURCE]
+BLOCK_M = {32: 16, 64: 32, 128: 64, 256: 96}[SOURCE]
 COMPACT_B128 = os.getenv("GLM_COMPACT_B128") == "1"
 if COMPACT_B128 and (SOURCE != 128 or os.getenv("GLM_SLOT_BUDGETS") != "1"):
     raise ValueError("compact KV requires the four-arm BS128 cohort")
-KV_GIB = 184 if COMPACT_B128 else 48 * (SOURCE // 32)
-STOCK_OFFLOAD = {"w13_weight", "w2_weight"} if SOURCE == 128 else set()
-if COMPACT_B128:
+SEGMENT_STEPS = 500 if FAST_GRID and SOURCE == 256 else 2000
+KV_GIB = {64: 96, 128: 184, 256: 128}[SOURCE] if FAST_GRID else (184 if COMPACT_B128 else 48 * (SOURCE // 32))
+OFFLOAD_GIB = 64 if SOURCE >= 128 else 0
+STOCK_OFFLOAD = {"w13_weight", "w2_weight"} if OFFLOAD_GIB else set()
+if COMPACT_B128 or (FAST_GRID and OFFLOAD_GIB):
     STOCK_OFFLOAD.update(("w13_weight_scale", "w2_weight_scale"))
 SLOT_PRICE = (249, 89)
 NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
@@ -116,8 +123,11 @@ def prepare(root, model):
     ]
     if SOURCE >= 64:
         topics.extend("水文 航空 航运 建筑 通信 地图 海洋 农业 冶金 材料 化工 天文 大气 生物 医学 公路".split())
-    if SOURCE == 128:
+    if SOURCE >= 128:
         topics.extend("铁路 港口 食品 陶瓷 考古 力学 光学 声学 热学 矿业 电子 纺织 造纸 印刷 环境 测绘 冰川 湖泊 沼泽 草原 沙漠 湿地 岛屿 潮汐 风能 水能 农机 气候 建材 船舶 档案 文学".split())
+    if SOURCE == 256:
+        tasks += ["常见问题", "实际案例", "关键参数", "发展趋势", "技术路线", "典型故障", "设计目标", "评价方法",
+                  "风险评估", "测试步骤", "材料选择", "数据处理", "控制方法", "工作原理", "应用条件", "经济效益"]
     prompts = [
         tok.encode(f"请结合具体实例，解释{topic}研究中的{task}，并说明你的推理过程。")
         for topic in topics
@@ -160,11 +170,11 @@ def validate_refit_setup(arm, setup, native_setup=None):
     roles = [[2, 1, 136], [1, 0, 11 if eco else 12]]
     if eco:
         roles.append([4, 0, 1])
-    if arm in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch"):
+    if arm in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch") or (FAST_GRID and eco):
         roles[0], roles[1] = roles[1], roles[0]
     if arm == "eco8_count_first":
         roles.insert(0, [6, 0, 1])
-    roles.append([3, 1, 64])
+    roles.append([3, 1, 128 if SOURCE == 256 else 64])
     if len(setup) != 8 or (native_setup is not None and len(native_setup) != 8):
         raise ValueError(f"{arm}: expected eight current and eight reference ranks")
     for rank, worker in enumerate(setup):
@@ -173,7 +183,7 @@ def validate_refit_setup(arm, setup, native_setup=None):
                         eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
         if COUNT_FIRST:
             expected["count_first_active"] = True
-        if SHARED_PREFETCH:
+        if SHARED_PREFETCH or (FAST_GRID and eco):
             expected["shared_prefetch_active"] = True
         if native_setup is not None:
             expected["gpu"] = native_setup[rank]["gpu"]
@@ -233,11 +243,11 @@ def arm_run(root, arm):
         enforce_eager=False,
         worker_extension_cls="glm53_decode_worker.GlmWorker",
         max_num_seqs=BS,
-        max_num_batched_tokens=2048,
+        max_num_batched_tokens=4096 if SEGMENT_STEPS == 500 else 2048,
         max_model_len=2464,
         kv_cache_memory_bytes=KV_GIB << 30,
         # Native vLLM MXFP4 weights serve prefill. Measured dispatch/GEMM uses the separate GC bank.
-        cpu_offload_gb=64 if SOURCE == 128 else 0,
+        cpu_offload_gb=OFFLOAD_GIB,
         cpu_offload_params=STOCK_OFFLOAD,
         seed=0,
         dtype="bfloat16",
@@ -271,7 +281,10 @@ def arm_run(root, arm):
         result["start_policy"] = "count_row_fanout_then_independent_shared_dispatch_plan"
     if ORDERED_START:
         result["start_policy"] = "dispatch_epoch_then_shared_mma_then_plan"
-    if DISPATCH_PAIR or PEAK_TWO:
+    if FAST_GRID:
+        result.update(start_policy=("independent_roots_shared_l1_descriptor_prefetch" if arm == "eco8"
+                                    else "native_shared_first"), segment_steps=SEGMENT_STEPS)
+    if FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
     if PERFORMANCE_PAIR:
@@ -306,36 +319,67 @@ def arm_run(root, arm):
     params = SamplingParams(
         temperature=0, max_tokens=2400, ignore_eos=True, output_kind=RequestOutputKind.DELTA
     )
-    for key, prompt in zip(tokens, prompts):
-        engine.add_request(key, {"prompt_token_ids": prompt}, params)
+    active = {}
 
     def step(collect=True):
         outputs = engine.step()
         if collect:
             for out in outputs:
-                tokens[out.request_id].extend(out.outputs[0].token_ids)
+                tokens[active[out.request_id]].extend(out.outputs[0].token_ids)
         return sum(len(out.outputs[0].token_ids) for out in outputs)
 
-    while not all(tokens.values()):
-        step()
-        if max(map(len, tokens.values())) >= 400:
-            raise ValueError("prefill exceeds capacity")
+    def prefill(segment):
+        if active:
+            engine.abort_request(list(active))
+            if engine.has_unfinished_requests():
+                raise ValueError("previous request set was not retired")
+        active.clear()
+        before = [len(v) for v in tokens.values()]
+        for key, prompt in zip(tokens, prompts):
+            request = f"{key}-s{segment}" if segment else key
+            active[request] = key
+            context = prompt + tokens[key][-16:] if segment else prompt
+            engine.add_request(request, {"prompt_token_ids": context}, params)
+        while any(len(v) == n for v, n in zip(tokens.values(), before)):
+            step()
+            if max(len(v)-n for v, n in zip(tokens.values(), before)) >= 400:
+                raise ValueError("prefill exceeds capacity")
+
+    def check_segment_memory(segment):
+        memory = rpc("glm_kv_capacity")
+        result.setdefault("segment_memory", {})[str(segment)] = memory
+        if any(r["kv_budget_bytes"] != KV_GIB << 30 or r["available_blocks"] < r["required_blocks"]
+               for r in memory):
+            raise ValueError(f"insufficient KV blocks for segment {segment}: {memory}")
+
+    prefill(0)
     for phase in ("stats", "measure"):
-        if COMPACT_B128 and phase == "stats":
+        if SEGMENT_STEPS == 500 and phase == "measure":
+            prefill(2)
+            check_segment_memory(2)
+        if (COMPACT_B128 or FAST_GRID) and phase == "stats":
             memory = rpc("glm_kv_capacity")
             (folder / "memory.json").write_text(json.dumps(memory, indent=2) + "\n")
             if any(r["kv_budget_bytes"] != KV_GIB << 30 for r in memory):
                 raise ValueError(f"worker did not install the common {KV_GIB} GiB KV budget")
             if any(r["available_blocks"] < r["required_blocks"] for r in memory):
-                raise ValueError(f"KV pool cannot retain 1024 requests through the last decode step: {memory}")
+                raise ValueError(f"KV pool cannot retain the full batch for the scheduled context window: {memory}")
             result["memory"] = memory
         rpc("glm_begin", phase)
         t = time.monotonic()
         for i in range(1000):
+            if SEGMENT_STEPS == 500 and i == 500:
+                paused = time.monotonic()
+                rpc("glm_segment_pause")
+                segment = 1 if phase == "stats" else 3
+                prefill(segment)
+                check_segment_memory(segment)
+                rpc("glm_segment_resume", phase)
+                t += time.monotonic() - paused
             sample = phase == "measure" and i == 1
             if sample:
                 rpc("glm_profile", True)
-            if step(collect=not PERFORMANCE_PAIR) != BS:
+            if step(collect=not PERFORMANCE_PAIR or (FAST_GRID and (arm == "vanilla" or SEGMENT_STEPS == 500))) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
             if (COUNT_FIRST or ORDERED_START) and phase == "stats" and i == 0:
                 probe = rpc("glm_check_start")
@@ -345,6 +389,12 @@ def arm_run(root, arm):
             if sample:
                 rpc("glm_profile", False)
         result[phase] = rpc("glm_end")
+        if FAST_GRID:
+            windows = 2 if SEGMENT_STEPS == 500 else 1
+            for segment in range(windows):
+                slices = [v["source_slices"][segment] for v in result[phase]]
+                if any(len(ids) != SOURCE for ids in slices) or sorted(i for ids in slices for i in ids) != list(range(BS)):
+                    raise ValueError(f"{arm} {phase} has overlapping or missing source streams")
         elapsed_key = phase + ("_wall_s" if PERFORMANCE_PAIR else "_wall_s_with_audit")
         result[elapsed_key] = time.monotonic() - t
         print(f"{arm} {phase} complete", flush=True)
@@ -427,7 +477,8 @@ def audit_cohort(arm, data, native):
 
 def reduce(root, arms=ARMS, filename="main.csv"):
     slot_budgets = os.getenv("GLM_SLOT_BUDGETS") == "1"
-    native = None if PERFORMANCE_PAIR else json.loads((root / "vanilla/result.json").read_text())
+    native = (json.loads((root / "vanilla/result.json").read_text())
+              if FAST_GRID or not PERFORMANCE_PAIR else None)
     summaries = []
     phases = {}
     for arm in arms:
@@ -450,6 +501,11 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         clocks = np.stack([load(root, arm, "measure", r, "clocks") for r in range(8)], axis=2)
         bm_values = {x["block_m"] for x in data["setup"]}
         width = 32 if arm == "vanilla" else plan_rows.shape[1] // 8
+        if FAST_GRID:
+            validate_refit_setup(arm, data["setup"], native["setup"])
+            for phase in ("stats", "measure"):
+                if ([w["source_slices"] for w in data[phase]] != [w["source_slices"] for w in native[phase]]):
+                    raise ValueError(f"{arm} {phase}: logical streams differ from native route-bank rows")
         if counts.shape != (1000, 75, 8, width) or any(s["slots"] != width for s in data["setup"]):
             raise ValueError(f"{arm}: measured slots differ from installed placement")
         if len(bm_values) != 1 or np.any(counts < 0):
@@ -502,13 +558,15 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             "m_ir": (m.max(-1) / m.mean(-1)).mean(),
         }
         if os.getenv("GLM_REFIT4") == "1":
-            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS, shared_first=arm not in ("eco8_dispatch", "eco8_peak2", "eco8_prefetch", "eco8_count_first"))
+            row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS,
+                       shared_first=not (FAST_GRID and arm == "eco8") and arm not in
+                       ("eco8_dispatch", "eco8_peak2", "eco8_prefetch", "eco8_count_first"))
         if os.getenv("GLM_GRID_SOURCE"):
             if not PERFORMANCE_PAIR:
                 validate_refit_setup(arm, data["setup"], native["setup"])
             row.update(native_reused=arm == "vanilla" and SOURCE == 32,
-                       kv_gib_per_rank=KV_GIB, stock_offload_gib=64 if SOURCE == 128 else 0)
-        if COMPACT_B128:
+                       kv_gib_per_rank=KV_GIB, stock_offload_gib=OFFLOAD_GIB)
+        if COMPACT_B128 or FAST_GRID:
             memory = data["memory"]
             if len(memory) != 8 or [r["rank"] for r in memory] != list(range(8)):
                 raise ValueError("incomplete KV budget evidence")
@@ -524,7 +582,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             score = clocks[:, :, :, 19]
             if os.getenv("GLM_GRID_SOURCE"):
                 wb, wa = SLOT_PRICE
-                if not PERFORMANCE_PAIR or PEAK_TWO:
+                if not PERFORMANCE_PAIR or PEAK_TWO or FAST_GRID:
                     np.testing.assert_array_equal(score, t + wb * m + wa * a)
                 row.update(wb=wb, wa=wa, slack=bm + wb + wa)
             routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
@@ -566,23 +624,30 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             phases[arm].update(
                 replay2_rank_timings={
                     layer: sample_times(root / arm / "perfetto", layer, eco=arm.startswith("eco"),
-                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR or PEAK_TWO else None,
+                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR or PEAK_TWO or (FAST_GRID and arm == "eco8") else None,
                                         dispatch_counts=arm == "eco8_dispatch")
                     for layer in LAYERS},
                 slow_rank_dispatch_to_first_pull_us=np.take_along_axis(
                     clocks[..., 2] - clocks[..., 0], slow, axis=2).mean() / 1000,
                 peak_routed_us=(clocks[..., 7] - clocks[..., 4]).max(-1).mean() / 1000,
                 moe_us_by_50_steps=(span.max(-1) / 1000).reshape(20, 50, 75).mean((1, 2)).tolist())
-            if PEAK_TWO:
+            if PEAK_TWO or (FAST_GRID and arm == "eco8"):
                 from glm53_peak_repair import launch_metrics, repair_totals, routed_balance
                 phases[arm].update(routed_balance(routed), **launch_metrics(clocks))
                 row.update(repair_totals(root / arm))
         summaries.append(row)
     if PERFORMANCE_PAIR:
-        if tuple(arms) != PAIR_ARMS:
+        if not FAST_GRID and tuple(arms) != PAIR_ARMS:
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
+    refs = {r["arm"]: r["moe_us"] for r in summaries} if FAST_GRID else {}
     for row in summaries:
+        if FAST_GRID:
+            row["segment_steps"] = SEGMENT_STEPS
+            row["vs_native_pct"] = 100 * (row["moe_us"]/refs["vanilla"]-1)
+            if "rr" in refs:
+                row["vs_rr_pct"] = 100 * (row["moe_us"]/refs["rr"]-1)
+            continue
         if COUNT_FIRST:
             from glm53_count_first import baseline
             reference = baseline()
@@ -631,11 +696,18 @@ if __name__ == "__main__":
     elif args.action == "plan":
         plan(root, args.extra)
     elif args.action == "report" and PERFORMANCE_PAIR:
-        reduce(root, PAIR_ARMS)
+        measured = (tuple(a for a in PAIR_ARMS if (root / a / "result.json").is_file())
+                    if FAST_GRID else PAIR_ARMS)
+        if not measured or (FAST_GRID and measured[0] != "vanilla"):
+            raise ValueError("missing fresh native result")
+        reduce(root, measured)
         from eco_trace import export
-        for arm in PAIR_ARMS:
+        for arm in measured:
             for layer in LAYERS:
                 export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
+        if FAST_GRID and "eco8" in measured:
+            from glm53_split_index import check_dispatch_pair_samples
+            check_dispatch_pair_samples(root, ("eco8",), LAYERS)
         if DISPATCH_PAIR or PEAK_TWO:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, PAIR_ARMS, LAYERS)

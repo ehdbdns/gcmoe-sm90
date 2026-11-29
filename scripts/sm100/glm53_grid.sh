@@ -7,8 +7,10 @@ native32=${2:-/data0/home/admin/workspace/glm53-work/formal.aR8JB7wm/results}
 export GLM_GRID_ROOT="$grid"
 exec 7>"$grid/grid.lock"
 flock -n 7 || { echo "This grid is already being executed."; exit 75; }
+sizes=(32 64 128)
+if [[ $native32 == --fast-grid ]]; then sizes=(64 128 256); fi
 status=0
-for b in 32 64 128; do
+for b in "${sizes[@]}"; do
   index="$grid/job-$b"
   if [[ ! -s $index ]]; then
     job=$(mktemp -d "$(dirname "$grid")/formal.b$b-XXXXXXXX")
@@ -30,7 +32,19 @@ for b in 32 64 128; do
     status=1
     continue
   else
-    bash "$repo/scripts/sm100/glm53_execute.sh" "$job" --source-grid "$b" "$native32" || status=1
+    if [[ $native32 == --fast-grid ]]; then
+      if ! bash "$repo/scripts/sm100/glm53_execute.sh" "$job" --fast-grid "$b"; then
+        if [[ -s $dest/receipt.json && ! -s $job/published-sha ]]; then
+          if python3 "$repo/scripts/sm100/glm53_publish.py" "$dest" > "$job/publish-url.tmp"; then
+            mv "$job/publish-url.tmp" "$job/published-sha"
+          else
+            status=1
+          fi
+        fi
+      fi
+    else
+      bash "$repo/scripts/sm100/glm53_execute.sh" "$job" --source-grid "$b" "$native32" || status=1
+    fi
   fi
   if [[ ! -s $dest/receipt.json ]] || ! python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["exit_code"])' "$dest/receipt.json"; then
     status=1

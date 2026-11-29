@@ -26,6 +26,7 @@ class ReferenceTokens:
         self.batch_hash = hashlib.sha256() if audit else None
         self.device = device
         self.source_batch = int(os.getenv("GC_MOE_SOURCE_BATCH", "0"))
+        self.audit_source_once = False
         self.audit_source = False
         self.source_members = None
 
@@ -48,6 +49,8 @@ class ReferenceTokens:
             elif members != self.source_members:
                 raise ValueError("decode request ownership/order changed during the experiment")
             self.source_steps += 1
+            if self.audit_source_once:
+                self.audit_source = False
         rows = torch.tensor(indices, device=self.device)
         pos = self.positions.index_select(0, rows)
         if self.native is not None:

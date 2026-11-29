@@ -17,7 +17,7 @@ def historical_row():
     return row
 
 
-def unpack_repairs(clocks):
+def unpack_repairs(clocks, slack=402):
     """Restore the normal price column; called on host copies after timing."""
     raw = clocks[..., 19].copy()
     if not np.all(raw >> 52 == 1):
@@ -25,7 +25,7 @@ def unpack_repairs(clocks):
     first = (raw >> 32) & 1023
     second = (raw >> 42) & 1023  # 0 skipped; 1 scanned, no move; 1+gain moved
     if (np.any((second != 0) & (first == 0)) or np.any((second > 1) & (second < 8))
-            or np.any(first > 402) or np.any(second > 403)):
+            or np.any(first > slack) or np.any(second > slack + 1)):
         raise ValueError("invalid per-call peak repair gains")
     clocks[..., 19] = raw & 0xffffffff
     return np.stack([first, second], axis=-1).astype(np.uint16)

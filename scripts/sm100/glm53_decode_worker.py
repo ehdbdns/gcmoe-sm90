@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, COUNT_FIRST, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
+from glm53_matrix import BS, COUNT_FIRST, FAST_GRID, OFFLOAD_GIB, SEGMENT_STEPS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
 
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
@@ -115,6 +115,7 @@ class Decode:
         shape = (STEPS + 1, 75, SOURCE, 8)
         if not PERFORMANCE_PAIR:
             self.tags = torch.full((STEPS + 1, 75), -1, device="cuda", dtype=torch.int32)
+        if not PERFORMANCE_PAIR or (FAST_GRID and ARM == "vanilla"):
             self.ids = torch.empty(shape, device="cuda", dtype=torch.int32)
             self.gates = torch.empty(shape, device="cuda", dtype=torch.float32)
         if ARM == "vanilla":
@@ -188,7 +189,7 @@ class Decode:
             )
             col = layer - 3
             idx = torch.where(self.on.bool(), self.pos.clamp(max=STEPS), STEPS)
-            if not PERFORMANCE_PAIR:
+            if not PERFORMANCE_PAIR or (FAST_GRID and ARM == "vanilla"):
                 self.ids[:, col].index_copy_(0, idx, ids.int().unsqueeze(0))
                 self.gates[:, col].index_copy_(0, idx, w.float().unsqueeze(0))
             if ARM != "vanilla":
@@ -274,7 +275,7 @@ def install():
         torch.cuda.synchronize()
         stock_seconds = time.monotonic() - start
         STATE = Decode(model)
-        if os.getenv("GLM_COMPACT_B128") == "1":
+        if os.getenv("GLM_COMPACT_B128") == "1" or (FAST_GRID and OFFLOAD_GIB):
             # Drop free packing slabs before vLLM allocates the contiguous KV store.
             torch.cuda.empty_cache()
             free, total = torch.cuda.mem_get_info()
@@ -301,10 +302,14 @@ class GlmWorker:
                 "GLM hooks did not reach all sampled decoder layers in the captured graph"
             )
         s.setup_complete = True
-        self.reference = install_tokens(self.model_runner, ROOT, capacity=2400, audit=not PERFORMANCE_PAIR)
+        capacity = 4000 if SEGMENT_STEPS == 500 else 2400
+        self.reference = install_tokens(self.model_runner, ROOT, capacity=capacity, audit=not PERFORMANCE_PAIR)
+        if SEGMENT_STEPS == 500:
+            for segment in (1, 2, 3):
+                self.reference.keys.update({f"req{i}-s{segment}": i for i in range(BS)})
         stock_uva = sum(p.numel() * p.element_size() for p in self.model_runner.model.parameters()
                         if getattr(p, "_vllm_is_uva_offloaded", False))
-        if SOURCE == 128 and not stock_uva:
+        if OFFLOAD_GIB and not stock_uva:
             raise ValueError("large GLM cohort requires the stock prefill weights in vLLM UVA")
         self.phase = None
         mgr = self.model_runner.cudagraph_manager
@@ -331,7 +336,7 @@ class GlmWorker:
             "compute_sms": ctx.compute_sms,
             "roles": ctx.ep8_roles,
             **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
-            **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH else {}),
+            **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH or (FAST_GRID and ARM == "eco") else {}),
             "trace_level": s.buf.trace_level,
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,
@@ -349,7 +354,7 @@ class GlmWorker:
         states = runner.req_states
         slots = list(states.req_id_to_index.values())
         if len(slots) != BS or states.num_speculative_steps:
-            raise ValueError("KV sizing requires the complete greedy BS128 cohort")
+            raise ValueError("KV sizing requires the complete greedy cohort")
         lengths = states.total_len.gpu.cpu()[slots].tolist()
         groups = runner.kv_cache_config.kv_cache_groups
         sizes = [g.kv_cache_spec.block_size for g in groups]
@@ -359,7 +364,7 @@ class GlmWorker:
         return dict(rank=STATE.rank, kv_budget_bytes=int(runner.vllm_config.cache_config.kv_cache_memory_bytes),
                     kv_dtype=str(runner.vllm_config.cache_config.cache_dtype),
                     group_block_sizes=sizes, available_blocks=int(runner.kv_cache_config.num_blocks),
-                    required_blocks=required_kv_blocks(lengths, sizes, 2 * STEPS),
+                    required_blocks=required_kv_blocks(lengths, sizes, SEGMENT_STEPS),
                     longest_at_start=max(lengths), free_bytes=torch.cuda.mem_get_info()[0],
                     stock_uva_scale_bytes=sum(p.numel()*p.element_size() for p in scales))
 
@@ -382,6 +387,9 @@ class GlmWorker:
             self.reference.source_rank = s.rank
             self.reference.source_steps = 0
             self.reference.audit_source = True
+        if FAST_GRID:
+            self.source_slices = []
+            self._sample_source_slice()
         self.phase = phase
         if not PERFORMANCE_PAIR:
             self.start_positions = self.reference.positions.clone()
@@ -403,6 +411,41 @@ class GlmWorker:
         s.on.fill_(1)
         torch.cuda.synchronize()
         return True
+
+    def _sample_source_slice(self):
+        ref = self.reference
+        ref.audit_source_once = ref.audit_source = True
+        ref.source_members = None
+        ref.source_steps = 0
+        ref.source_batch, ref.source_rank = SOURCE, STATE.rank
+
+    def _save_source_slice(self):
+        ref = self.reference
+        if ref.source_steps != 1 or ref.source_members is None:
+            raise ValueError("missing source ownership sample")
+        self.source_slices.append(list(ref.source_members))
+
+    def glm_segment_pause(self):
+        s = STATE
+        if self.phase not in ("stats", "measure") or s.pos.item() != 500 or s.full_replays != 500:
+            raise ValueError("cannot renew KV before 500 full replays")
+        self._save_source_slice()
+        self.paused_phase, self.phase = self.phase, None
+        s.on.zero_()
+        self.warm = [row[3].clone() for row in s.maps.values()] if ARM == "eco" else []
+        torch.cuda.synchronize()
+
+    def glm_segment_resume(self, phase):
+        s = STATE
+        if phase != self.paused_phase or s.pos.item() != 500 or s.full_replays != 500:
+            raise ValueError("KV renewal advanced the decode measurement")
+        for row, saved in zip(s.maps.values(), self.warm):
+            row[3].copy_(saved)
+        self.warm = []
+        self._sample_source_slice()
+        self.phase = phase
+        s.on.fill_(1)
+        torch.cuda.synchronize()
 
     def glm_check_shared_prefetch(self):
         from glm53_shared_prefetch import replay_layer
@@ -433,7 +476,7 @@ class GlmWorker:
                 if not PERFORMANCE_PAIR and (not torch.equal(sample["counts"], s.recv[1, layer - 3])
                                             or not torch.equal(sample["clocks"], s.clocks[1, layer - 3])):
                     raise ValueError("captured sample differs from replay 2 archive")
-                save_sample(sample, ticks, folder, rank=s.rank, step=2, layer=layer, block_m=s.bm, peak_two=PEAK_TWO)
+                save_sample(sample, ticks, folder, rank=s.rank, step=2, layer=layer, block_m=s.bm, peak_two=PEAK_TWO or (FAST_GRID and ARM == "eco"))
             del self.window
         return True
 
@@ -450,6 +493,10 @@ class GlmWorker:
         self.phase = None
         folder = ROOT / LABEL
         if PERFORMANCE_PAIR:
+            if FAST_GRID and ARM == "vanilla":
+                torch.save((s.ids[:-1].cpu(), s.gates[:-1].cpu()), ROOT / f"{phase}-reference-{s.rank}.pt")
+                if phase == "stats":
+                    np.savez(folder / f"stats-rank{s.rank}.npz", counts=s.recv[:-1].cpu().numpy())
             if phase == "measure":
                 clocks = s.clocks[:-1].cpu().numpy()
                 extra = {}
@@ -457,12 +504,16 @@ class GlmWorker:
                     extra["count_row_ticks"] = s.count_ticks[:-1].cpu().numpy()
                 if ORDERED_START:
                     extra["gate_start_ns"] = s.gate_starts[:-1].cpu().numpy()
-                if PEAK_TWO:
+                if PEAK_TWO or (FAST_GRID and ARM == "eco"):
                     from glm53_peak_repair import unpack_repairs
-                    extra["repairs"] = unpack_repairs(clocks)
+                    extra["repairs"] = unpack_repairs(clocks, s.bm + 249 + 89)
                 np.savez(folder / f"measure-rank{s.rank}.npz", counts=s.recv[:-1].cpu().numpy(),
                          clocks=clocks, bm=s.bm, **extra)
-            return {"boundary": {"kv_mode": "in_process"}, "full_replays": s.full_replays}
+            result = {"boundary": {"kv_mode": "in_process"}, "full_replays": s.full_replays}
+            if FAST_GRID:
+                self._save_source_slice()
+                result["source_slices"] = self.source_slices
+            return result
         ids, gates = s.ids[:-1].cpu(), s.gates[:-1].cpu()
         if ARM == "vanilla":
             torch.save((ids, gates), ROOT / f"{phase}-reference-{s.rank}.pt")

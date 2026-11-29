@@ -1,0 +1,11 @@
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -636,7 +636,7 @@
+     trace = dict(trace_offset=sym_buffer.trace_offset if sym_buffer.trace_level else 0,
+                  trace_capacity=sym_buffer.trace_capacity)
+     shared_prefetch = (eco and not _eco_helper and config.shared_experts == 1
+-                       and config.tokens == 128 and config.block_m == 64
++                       and (config.tokens, config.block_m) in ((64, 32), (128, 64), (256, 96))
+                        and os.environ.get('GC_MOE_SM100_SHARED_PREFETCH') == '1')
+     plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,

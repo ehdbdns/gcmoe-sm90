@@ -59,7 +59,12 @@ apply_gc_patch() {
 apply_gc_patch "$root/eco-upstream" split_index
 performance_pair=0
 if [[ ${GLM_PEAK_TWO:-0} == 1 || ${GLM_DISPATCH_PAIR:-0} == 1 || ${GLM_FIRST_L1_PAIR:-0} == 1 ]]; then performance_pair=1; fi
-if [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
+if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+  performance_pair=1
+  apply_gc_patch "$root/eco-upstream" peak2
+  apply_gc_patch "$root/eco-upstream" shared_prefetch
+  apply_gc_patch "$root/eco-upstream" grid_prefetch
+elif [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   if [[ ${GLM_SHARED_PREFETCH:-0} == 1 ]]; then
     [[ ${GLM_ORDERED_START:-0} == 0 ]]
@@ -205,7 +210,10 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ $performance_pair == 1 ]]; then
+if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+  arms=(vanilla rr eco8)
+  "$py" scripts/sm100/glm53_matrix.py prepare "$root"
+elif [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
   arms=(rr eco8)
   if [[ ${GLM_COUNT_FIRST:-0} == 1 ]]; then arms=(eco8_count_first)
@@ -319,6 +327,7 @@ extra=8
 if [[ ${GLM_REFIT4:-0} == 1 ]]; then extra=4; fi
 pos=0
 retry=0
+cohort_rc=0
 while (( pos < ${#arms[@]} )); do
   arm=${arms[pos]}
   if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then
@@ -355,6 +364,10 @@ WARM
   arm_upstream="$root/upstream"
   if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
   if [[ $arm == eco8_dispatch ]]; then arm_upstream="$root/dispatch-upstream"; fi
+  if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+    export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
+    if [[ $arm == eco8 ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
+  fi
   PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
     "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
   export CUDA_VISIBLE_DEVICES=''
@@ -369,6 +382,12 @@ WARM
     if [[ $arm == vanilla && ${GLM_SLOT_BUDGETS:-0} != 1 ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
     pos=$((pos + 1))
     retry=0
+    continue
+  fi
+  if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+    if [[ $arm == vanilla ]]; then exit "$code"; fi
+    cohort_rc=$code
+    pos=$((pos + 1))
     continue
   fi
   if [[ ${GLM_COMPACT_B128:-0} == 1 ]]; then
@@ -415,7 +434,7 @@ WARM
 done
 if [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_matrix.py report "$root"
-  exit 0
+  exit "$cohort_rc"
 fi
 if [[ -n ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then
   "$py" scripts/sm100/glm53_split_index.py report "$root" "$GLM_SPLIT_INDEX_REFERENCE"

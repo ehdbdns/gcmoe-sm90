@@ -36,7 +36,7 @@ def save_sample(values, ticks, folder, *, rank, step, layer, block_m, peak_two=F
     readings = {key: value.detach().cpu().numpy() for key, value in values.items()}
     if peak_two:
         from glm53_peak_repair import unpack_repairs
-        readings["repairs"] = unpack_repairs(readings["clocks"])
+        readings["repairs"] = unpack_repairs(readings["clocks"], block_m + 249 + 89)
     if "events" in readings:
         used = int(readings["clocks"][20])
         if not 0 <= used <= len(readings["events"]):

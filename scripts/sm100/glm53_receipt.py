@@ -30,12 +30,16 @@ def first_errors(log, output):
         output.write_text("\n".join(lines) + "\n")
 
 
-def collect_grid(grid, root, out):
+def collect_grid(grid, root, out, fast=False):
     rows = []
-    for size in (32, 64, 128):
+    sizes = (64, 128, 256) if fast else (32, 64, 128)
+    expected = [("vanilla", 0), ("rr", 1), ("eco8", 8)]
+    if not fast:
+        expected.append(("eco12", 12))
+    for size in sizes:
         job = Path((grid / f"job-{size}").read_text().strip())
         results = job / "results"
-        if size != 128:
+        if size != sizes[-1]:
             previous = job / "receipt" / job.name / "receipt.json"
             if not previous.exists() or json.loads(previous.read_text())["exit_code"] != 0:
                 return  # Keep the final cohort's standalone receipt if an earlier cohort failed.
@@ -43,8 +47,7 @@ def collect_grid(grid, root, out):
             raise ValueError("grid index points at a different final cohort")
         with (results / "main.csv").open() as f:
             group = list(csv.DictReader(f))
-        if [(r["arm"], int(r["extra_slots_per_rank"])) for r in group] != [
-                ("vanilla", 0), ("rr", 1), ("eco8", 8), ("eco12", 12)]:
+        if [(r["arm"], int(r["extra_slots_per_rank"])) for r in group] != expected:
             raise ValueError("incomplete slot grid")
         for row in group:
             if (int(row["bs"]) != size or int(row["global_streams"]) != 8 * size
@@ -72,7 +75,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["eco8_count_first"] and os.getenv("GLM_COUNT_FIRST") == "1")
+        if ((arms == ["vanilla", "rr", "eco8"] and os.getenv("GLM_FAST_GRID") == "1")
+                or (arms == ["eco8_count_first"] and os.getenv("GLM_COUNT_FIRST") == "1")
                 or (arms == ["eco8_prefetch"] and os.getenv("GLM_SHARED_PREFETCH") == "1")
                 or (arms == ["eco8_peak2"] and os.getenv("GLM_PEAK_TWO") == "1")
                 or (arms == ["rr", "eco8"] and os.getenv("GLM_FIRST_L1_PAIR") == "1")
@@ -138,8 +142,9 @@ def collect(root, out, rc):
                 f.seek(max(0, path.stat().st_size - 48000))
                 tail = f.read().decode(errors="replace").splitlines()[-100:]
             (out / "failure-tail.txt").write_text(re.sub(r"\S+://\S+", "[URL]", "\n".join(tail)) + "\n")
-    if rc == 0 and receipt.get("streams_per_source_rank") == 128 and os.getenv("GLM_GRID_ROOT"):
-        collect_grid(Path(os.environ["GLM_GRID_ROOT"]), root, out)
+    fast = os.getenv("GLM_FAST_GRID") == "1"
+    if rc == 0 and receipt.get("streams_per_source_rank") == (256 if fast else 128) and os.getenv("GLM_GRID_ROOT"):
+        collect_grid(Path(os.environ["GLM_GRID_ROOT"]), root, out, fast=fast)
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
