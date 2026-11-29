@@ -2,6 +2,7 @@
 # Full-model four-arm groups on the shared H20 node.
 set -eo pipefail
 source_sharded=0
+unset SM90_GRID_PAIR GC_MOE_SM90_ECO144_M SM90_GRID_REFERENCE_REPLAY
 unset GC_MOE_SOURCE_BATCH SM90_SLOT_MATRIX SM90_SLOT_ARM
 unset SM90_AUCTION_PAIR SM90_AUCTION_REPLAY GC_MOE_ECO_FINE_AUCTION
 unset SM90_SHARED_PLAN_OVERLAP SM90_SHARED_FIRST_WA1 SM90_WA1_PROFILE_DIR SM90_FINE_WA1_REFERENCE GC_MOE_EP8_LINEAR SM90_LINEAR_WA_PAIR SM90_SIX_ARM SM90_IR_REFERENCE
@@ -12,7 +13,13 @@ else
   if [[ ${1:-} == --linear-ep8 ]]; then shift; fi
   export GC_MOE_EP8_LINEAR=1 GC_PREFILL_MARGIN=256
   batches=(32 64 128 256 512 1024)
-  if [[ ${1:-} == --per-rank || ${1:-} == --per-rank-slots ]]; then
+  if [[ ${1:-} == --eco144-bs64 ]]; then
+    source_sharded=1
+    batches=(512)
+    unset GC_MOE_FORCE_WORKERS
+    export SM90_GRID_PAIR=1
+    shift
+  elif [[ ${1:-} == --per-rank || ${1:-} == --per-rank-slots ]]; then
     if [[ $1 == --per-rank-slots ]]; then export SM90_SLOT_MATRIX=1; fi
     source_sharded=1
     batches=(64 128 256 512 1024 2048)
@@ -25,7 +32,7 @@ else
     batches=("$2"); export SM90_IR_REFERENCE=1; shift 2
   fi
 fi
-[[ $# == 1 && $1 != --* ]] || { echo "usage: run_full_model_four.sh [--per-rank-slots|--per-rank|--linear-ep8|--fine-bs512-1024|--ir-reference BS|--auction-bs256|--auction-bs512-1024] JOB_DIRECTORY" >&2; exit 2; }
+[[ $# == 1 && $1 != --* ]] || { echo "usage: run_full_model_four.sh [--eco144-bs64|--per-rank-slots|--per-rank|--linear-ep8|--fine-bs512-1024|--ir-reference BS|--auction-bs256|--auction-bs512-1024] JOB_DIRECTORY" >&2; exit 2; }
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -m "$1")
 mkdir -p "$job"
@@ -45,9 +52,11 @@ else
   test ! -e "$job/auction-pair"
 fi
 if [[ -f $job/measurement.sha ]]; then
+  [[ $(cat "$job/grid-pair" 2>/dev/null || echo 0) == "${SM90_GRID_PAIR:-0}" ]] || exit 2
   [[ $(cat "$job/slot-matrix" 2>/dev/null || echo 0) == "${SM90_SLOT_MATRIX:-0}" ]] || exit 2
   [[ $(cat "$job/per-rank" 2>/dev/null || echo 0) == "$source_sharded" ]] || exit 2
 fi
+echo "${SM90_GRID_PAIR:-0}" > "$job/grid-pair"
 echo "$source_sharded" > "$job/per-rank"
 echo "${SM90_SLOT_MATRIX:-0}" > "$job/slot-matrix"
 sha=$(git rev-parse HEAD)
@@ -127,7 +136,7 @@ for bs in "${batches[@]}"; do
   fi
 done
 if (( failed )); then exit "$failed"; fi
-if [[ ${SM90_IR_REFERENCE:-0} == 1 || ${SM90_AUCTION_PAIR:-0} == 1 ]]; then exit 0; fi
+if [[ ${SM90_IR_REFERENCE:-0} == 1 || ${SM90_AUCTION_PAIR:-0} == 1 || ${SM90_GRID_PAIR:-0} == 1 ]]; then exit 0; fi
 python3 - "$job" "$source_sharded" "${batches[@]}" <<'PY'
 import csv, os, pathlib, sys
 job = pathlib.Path(sys.argv[1])

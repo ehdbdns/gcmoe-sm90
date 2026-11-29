@@ -103,6 +103,13 @@ PY
     SM90_AUCTION_REPLAY=$(cat "$group/reference-mode.txt")
     export GC_MOE_SM90_SPLIT_SHARED=1 GC_MOE_SM90_SPLIT_SHARED_M=32
   fi
+  if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
+    [[ $four == 1 && $bs == 512 && $GC_MOE_SOURCE_BATCH == 64 ]] || exit 2
+    arms=(eco_m16 eco_m64)
+    "$py" scripts/sm90/eco144_pair.py stage "$GC_MOE_FIXED_DIR" "$group"
+    export SM90_GRID_REFERENCE_REPLAY
+    SM90_GRID_REFERENCE_REPLAY=$(cat "$group/reference-mode.txt")
+  fi
   for arm in "${arms[@]}"; do
     export GC_MOE_MATRIX_ARM="$arm"
     if [[ ${SM90_SLOT_MATRIX:-0} == 1 ]]; then
@@ -112,6 +119,11 @@ PY
     if [[ ${SM90_AUCTION_PAIR:-0} == 1 ]]; then
       export GC_MOE_MATRIX_ARM=eco GC_MOE_ECO_FINE_AUCTION=0
       if [[ $arm == eco_small ]]; then export GC_MOE_ECO_FINE_AUCTION=1; fi
+    fi
+    timed=()
+    if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
+      export GC_MOE_MATRIX_ARM=eco GC_MOE_SM90_ECO144_M="${arm#eco_m}"
+      timed=(timeout --kill-after=120s 90m)
     fi
     dst="$group/$arm"
     mkdir "$dst"
@@ -131,7 +143,7 @@ PY
     nvidia-smi --query-gpu=index,uuid,name,pci.bus_id,driver_version,power.limit,clocks.max.sm,clocks.max.memory --format=csv,noheader > "$dst/hardware.csv"
     awk -F, '$3 !~ /NVIDIA H20/ { bad=1 } END { exit (NR != 8 || bad) }' "$dst/hardware.csv"
     echo "Starting BS=$bs arm=$arm"
-    if bash scripts/trace_layer/run_aligned_ep8.sh "$sha" --study-main20 > "$log" 2>&1; then code=0; else code=$?; fi
+    if "${timed[@]}" bash scripts/trace_layer/run_aligned_ep8.sh "$sha" --study-main20 > "$log" 2>&1; then code=0; else code=$?; fi
     if [[ $four == 1 || $wa_pair == 1 ]]; then flock -u 9; fi
     raw=$(sed -n 's/^Capture workspace: //p' "$log")
     if [[ -d "$raw" ]]; then
@@ -143,8 +155,8 @@ PY
     grep -Fxq exit_code=0 "$dst/status.txt"
     test "$(cat "$dst/execution.sha")" = "$sha"
     cp "$GC_MOE_FIXED_DIR/$arm-layout.json" "$dst/installed-layout.json"
-    if [[ $arm == vanilla || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
-      if [[ $arm == eco ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
+    if [[ $arm == vanilla || $arm == eco_m16 || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
+      if [[ $arm == eco || $arm == eco_m16 ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
       mkdir "$group/checkpoint"
       mkdir "$group/checkpoint/prefill"
       cp "$GC_MOE_STRICT_STATE_DIR"/prefill/rank{0..7}.json "$group/checkpoint/prefill/"
@@ -156,7 +168,9 @@ PY
     elif [[ $arm == rr || ( $wa_pair == 1 && $arm == eco_linear ) ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
   done
   (cd "$GC_MOE_FIXED_DIR" && sha256sum stats-rank*.pt measure-rank*.pt stats-demand.npz tokens.json placement*.json *-layout.json) > "$group/workload.sha256"
-  if [[ ${SM90_IR_REFERENCE:-0} == 1 ]]; then
+  if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
+    "$py" scripts/sm90/eco144_pair.py report "$group"
+  elif [[ ${SM90_IR_REFERENCE:-0} == 1 ]]; then
     test -s "$group/rr/installed-layout.json"
   elif [[ ${SM90_AUCTION_PAIR:-0} == 1 ]]; then
     "$py" scripts/sm90/auction_pair.py report "$out" --bs "$bs"

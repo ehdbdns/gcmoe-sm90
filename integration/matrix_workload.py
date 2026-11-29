@@ -111,6 +111,8 @@ def prepare_matrix(worker, buf, modules, ref):
             label = os.environ["SM90_SLOT_ARM"]
         if os.getenv("SM90_AUCTION_PAIR") == "1" and os.environ["GC_MOE_ECO_FINE_AUCTION"] == "1":
             label = "eco_small"
+        if os.getenv("GC_MOE_SM90_ECO144_M"):
+            label = "eco_m" + os.environ["GC_MOE_SM90_ECO144_M"]
         path = Path(os.environ["GC_MOE_FIXED_DIR"]) / (label + "-layout.json")
         with path.open("x") as f:
             json.dump(layout, f)
@@ -129,7 +131,8 @@ def prepare_matrix(worker, buf, modules, ref):
             expected = {"mode": 0, "slack": 91 if os.getenv("SM90_SHARED_FIRST_WA1") == "1" else 92}
         if os.getenv("GC_MOE_SOURCE_BATCH"):
             from source_batch import routed_m
-            expected = {"mode": 0, "slack": 27 + routed_m(tape.batch)}
+            height = int(os.getenv("GC_MOE_SM90_ECO144_M") or routed_m(tape.batch))
+            expected = {"mode": 0, "slack": 27 + height}
         if plan_price != expected:
             raise ValueError(f"prepared ECO price {plan_price} differs from assigned {expected}")
     controls = runner_boundary(worker.model_runner, ref)

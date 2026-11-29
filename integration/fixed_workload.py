@@ -19,10 +19,14 @@ def auction_pair_baseline():
 def publishes_boundary():
     # Both auction arms restore these same KV images outside the timed windows,
     # even when the route and feedback banks already exist from an earlier run.
+    if os.getenv("GC_MOE_SM90_ECO144_M"):
+        return os.environ["GC_MOE_SM90_ECO144_M"] == "16"
     return auction_pair_baseline() or publishes_checkpoint()
 
 
 def publishes_checkpoint():
+    if os.getenv("GC_MOE_SM90_ECO144_M"):
+        return publishes_boundary() and os.environ["SM90_GRID_REFERENCE_REPLAY"] == "0"
     if os.getenv("SM90_AUCTION_PAIR") == "1":
         return auction_pair_baseline() and os.environ["SM90_AUCTION_REPLAY"] == "0"
     if os.getenv("SM90_SIX_ARM") == "1":

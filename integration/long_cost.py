@@ -195,6 +195,13 @@ def register_long_rpc(worker_class, get_buffer, modules):
                 raise ValueError("incomplete per-source decode window")
             from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import prepared_routed_m
             audit["routed_block_m"] = prepared_routed_m(buf.layout, tape.batch)
+            if os.getenv("GC_MOE_SM90_ECO144_M"):
+                from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import prepared_split_geometry
+                geometry = prepared_split_geometry(buf.layout, tape.batch)
+                if (audit["routed_block_m"] != int(os.environ["GC_MOE_SM90_ECO144_M"])
+                        or geometry[2] != (144, 384)):
+                    raise ValueError(f"incorrect live ECO144 geometry: {geometry}")
+                audit["role_geometry"] = geometry
             audit.update(source_requests=list(ref.source_members), source_steps=ref.source_steps,
                          source_route_shape=list(tape.ids.shape))
         counts = tape.counts.cpu().numpy()

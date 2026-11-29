@@ -44,6 +44,16 @@ def _get_sm90_role_config(config, dispatch_sms: int, compute_sms: int):
             raise ValueError(f'GC_MOE_BLOCK_M_FORCE={_bm} unsupported on SM90 '
                              '(only 16/32/64 fit the shared-memory budget)')
         tile_m = _bm
+    # Opt-in for just the source-sharded 64-row ECO decode bucket. Graphs for
+    # prefill and other token counts retain the historical launch geometry.
+    trial_m = int(os.getenv("GC_MOE_SM90_ECO144_M", "0"))
+    grid_trial = bool(trial_m and config.bound == 64 and config.eco_logical_experts)
+    if grid_trial:
+        if (trial_m not in (16, 64) or os.getenv("GC_MOE_SOURCE_BATCH") != "64"
+                or compute_sms != 72 or dispatch_sms != 6 or not config.plan_dispatch
+                or _bm or not config.split_shared or config.split_shared_m != 32):
+            raise ValueError("invalid BS64 ECO144 graph configuration")
+        tile_m = trial_m
     workers = (1 if tile_m == 64 else 2) if pipelined else (3 if tile_m == 8 else 2)
     import os as _osw
     if _osw.environ.get('GC_MOE_FORCE_WORKERS'):
@@ -86,7 +96,7 @@ def _get_sm90_role_config(config, dispatch_sms: int, compute_sms: int):
     # batch) to 199 KB (tile_m=64) of shared memory, and a leftover *half* SM
     # is not enough -- the plan CTA is only scheduled on a completely free SM
     # (2 CTAs per SM co-residency starved it), hence one whole SM.
-    routed_grid = compute_sms * workers
+    routed_grid = 144 if grid_trial else compute_sms * workers
     if getattr(config, 'eco_logical_experts', 0) and not getattr(config, 'plan_dispatch', False):
         # [ECO-SM142] The routed role is PERSISTENT: `workers` CTAs per SM
         # co-reside and grid-stride over the M blocks, so `grid == CTAs`, and
@@ -130,7 +140,7 @@ def _get_sm90_role_config(config, dispatch_sms: int, compute_sms: int):
         l1_tiles = config.intermediate * config.shared_experts // 128
         tasks = blocks * max(l1_tiles, config.hidden // 256)
         limit = 2 * compute_sms if tile_m == 64 else routed_grid
-        if tile_m == 64:
+        if tile_m == 64 and not grid_trial:
             shared_l2_grid = max(1, compute_sms // 4)
         full_m64_tasks = config.tokens // 64 * l1_tiles
         if (config.split_shared_m == 64 and tile_m == 64 and config.tokens % 64 == 0
