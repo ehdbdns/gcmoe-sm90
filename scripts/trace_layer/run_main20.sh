@@ -106,6 +106,7 @@ PY
   if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
     [[ $four == 1 && $bs == 512 && $GC_MOE_SOURCE_BATCH == 64 ]] || exit 2
     arms=(eco_m16 eco_m64)
+    if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then arms=(rr eco_fine eco_block); fi
     "$py" scripts/sm90/eco144_pair.py stage "$GC_MOE_FIXED_DIR" "$group"
     export SM90_GRID_REFERENCE_REPLAY
     SM90_GRID_REFERENCE_REPLAY=$(cat "$group/reference-mode.txt")
@@ -121,7 +122,15 @@ PY
       if [[ $arm == eco_small ]]; then export GC_MOE_ECO_FINE_AUCTION=1; fi
     fi
     timed=()
-    if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
+    if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then
+      export SM90_ABS_ARM=$arm SM90_WA1_PROFILE_DIR="$state/profile-$arm"
+      if [[ $arm == rr ]]; then
+        unset GC_MOE_SM90_ECO144_M
+      else
+        export SM90_SLOT_ARM=eco8 GC_MOE_MATRIX_ARM=eco GC_MOE_SM90_ECO144_M=16
+      fi
+      timed=(timeout --kill-after=120s 90m)
+    elif [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
       export GC_MOE_MATRIX_ARM=eco GC_MOE_SM90_ECO144_M="${arm#eco_m}"
       timed=(timeout --kill-after=120s 90m)
     fi
@@ -155,7 +164,7 @@ PY
     grep -Fxq exit_code=0 "$dst/status.txt"
     test "$(cat "$dst/execution.sha")" = "$sha"
     cp "$GC_MOE_FIXED_DIR/$arm-layout.json" "$dst/installed-layout.json"
-    if [[ $arm == vanilla || $arm == eco_m16 || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
+    if [[ $arm == vanilla || $arm == eco_m16 || ( ${SM90_ABS_TRIO:-0} == 1 && $arm == rr ) || ( ${SM90_AUCTION_PAIR:-0} == 1 && $arm == eco ) ]]; then
       if [[ $arm == eco || $arm == eco_m16 ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
       mkdir "$group/checkpoint"
       mkdir "$group/checkpoint/prefill"
@@ -164,11 +173,13 @@ PY
       cp "$GC_MOE_FIXED_DIR/stats-demand.npz" "$group/"
     fi
     if [[ ${SM90_SLOT_MATRIX:-0} == 1 ]]; then
-      if [[ $arm == rr || $arm == eco* ]]; then cp "$GC_MOE_FIXED_DIR/placement-$arm.json" "$group/"; fi
+      if [[ $arm == rr || $arm == eco* ]]; then cp "$GC_MOE_FIXED_DIR/placement-$SM90_SLOT_ARM.json" "$group/placement-$arm.json"; fi
     elif [[ $arm == rr || ( $wa_pair == 1 && $arm == eco_linear ) ]]; then cp "$GC_MOE_FIXED_DIR/placement.json" "$group/"; fi
   done
   (cd "$GC_MOE_FIXED_DIR" && sha256sum stats-rank*.pt measure-rank*.pt stats-demand.npz tokens.json placement*.json *-layout.json) > "$group/workload.sha256"
-  if [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
+  if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then
+    "$py" scripts/sm90/bs64_absolute.py "$group"
+  elif [[ ${SM90_GRID_PAIR:-0} == 1 ]]; then
     "$py" scripts/sm90/eco144_pair.py report "$group"
   elif [[ ${SM90_IR_REFERENCE:-0} == 1 ]]; then
     test -s "$group/rr/installed-layout.json"

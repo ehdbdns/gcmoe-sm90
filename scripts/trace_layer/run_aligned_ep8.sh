@@ -129,6 +129,11 @@ if [[ -n ${GC_MOE_SOURCE_BATCH:-} ]]; then
     export GC_MOE_EPLB_EXTRA_PER_RANK
   fi
 fi
+if [[ ${SM90_ABS_TRIO:-0} == 1 ]]; then
+  [[ $GC_MOE_SOURCE_BATCH == 64 && ${SM90_ABS_ARM:-} =~ ^(rr|eco_fine|eco_block)$ ]] || exit 2
+  if [[ $SM90_ABS_ARM == eco_block ]]; then export GC_MOE_ECO_FINE_AUCTION=0; fi
+  export GC_MOE_FINE_TRACE=1 GC_MOE_FINE_FLOOR=1 GC_MOE_FINE_EPOCHS=1 GC_MOE_FINE_RECS=2097152 GC_MOE_FINE_MIN_EPOCH=0 GC_MOE_FINE_MOD=0
+fi
 if [[ -n ${GC_BS256_TRACE_DIR:-} ]]; then
   [[ $variant == --study-main20 && $GC_MOE_MATRIX_BS == 256 && $GC_MOE_MATRIX_ARM =~ ^(rr|eco)$ ]] || exit 2
   export GC_MOE_FINE_TRACE=1 GC_MOE_FINE_FLOOR=1 GC_MOE_FINE_EPOCHS=1 GC_MOE_FINE_RECS=4194304 GC_MOE_FINE_MIN_EPOCH=0

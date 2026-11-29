@@ -247,7 +247,8 @@ def prepared_split_geometry(layout, tokens):
         variants = {
             tuple((b.role, b.grid, b.threads) for b in prepared.binaries)
             for (config, cached_layout, *_), prepared in _CACHE.items()
-            if config.tokens == tokens and cached_layout == layout and prepared.plan_slack is not None
+            if config.tokens == tokens and cached_layout == layout
+            and (prepared.plan_slack is not None) == layout.eco
         }
     if len(variants) != 1:
         raise ValueError(f'ambiguous prepared split role geometry for {tokens} tokens: {variants}')

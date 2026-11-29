@@ -12,22 +12,33 @@ def check(value, message):
         raise ValueError(message)
 
 
-def decode(trace, device, eco, *, reuse=False, tokens=128):
+def decode(trace, device, eco, *, reuse=False, tokens=128, block_m=64):
     calls = device['calls']
-    geometry = {tuple(v): int(k) for k, v in device['roles'].items()}
+    geometry = {}
+    for role, shape in device['roles'].items():
+        geometry.setdefault(tuple(shape), []).append(int(role))
     required = {1, 2, 3, 4, 8} | ({5, 7} if eco else set())
     if reuse:
         required.add(6)
-    check(set(geometry.values()) == required, 'missing or ambiguous role geometry')
-    kernels = {role: [] for role in required}
+    check({role for roles in geometry.values() for role in roles} == required, 'missing graph role')
+    launches = {shape: [] for shape in geometry}
     for event in trace['traceEvents']:
         if event.get('cat') == 'kernel' and 'gc_moe' in event['name'].lower():
             args = event['args']
-            role = geometry[args['grid'][0], args['block'][0]]
-            kernels[role].append((event['ts'], event['ts'] + event['dur']))
-    for events in kernels.values():
-        events.sort()
-        check(len(events) == len(calls), 'profiler must expose every child kernel of each replay')
+            shape = args['grid'][0], args['block'][0]
+            check(shape in launches, f'unexpected graph kernel geometry {shape}')
+            launches[shape].append((event['ts'], event['ts'] + event['dur']))
+    kernels = {}
+    for shape, roles in geometry.items():
+        times = sorted(launches[shape])
+        roles.sort()
+        check(len(times) == len(calls) * len(roles), 'missing or extra child kernel')
+        if len(roles) > 1:
+            # Shared L2 waits for the shared L1 launch (or completion).
+            check(roles == [4, 8] and all(a[0] < b[0] for a, b in zip(times[::2], times[1::2])),
+                  f'ambiguous role geometry {shape}')
+        for offset, role in enumerate(roles):
+            kernels[role] = times[offset::len(roles)]
     prev_end = -float('inf')
     for i, row in enumerate(calls):
         spans = {NAMES[r]: times[i] for r, times in kernels.items()}
@@ -36,7 +47,7 @@ def decode(trace, device, eco, *, reuse=False, tokens=128):
                   if name != 'combine'), 'ambiguous graph replay boundary')
         prev_end = c1
         stamps, clocks = row['stamps'], row['clocks']
-        check(stamps[0] == clocks[4] == row['epoch'] and stamps[22:24] == [64, tokens],
+        check(stamps[0] == clocks[4] == row['epoch'] and stamps[22:24] == [block_m, tokens],
               'mismatched device epoch, M or token count')
         check(clocks[0] > 0 and clocks[0] <= clocks[1] < clocks[2] <= clocks[3], 'invalid CTA clocks')
         d0, d1 = spans['dispatch']

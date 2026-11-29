@@ -35,7 +35,7 @@ def stage(bank, group):
         for name in files:
             (bank / name).symlink_to(source / name)
     (group / "reference-mode.txt").write_text(f"{int(replay)}\n")
-    print(f"Using archived source bank at {source}" if replay else "M16 will publish the two-arm reference")
+    print(f"Using archived source bank at {source}" if replay else "The first arm will publish the common source bank")
 
 
 def phase_times(folder, graph):

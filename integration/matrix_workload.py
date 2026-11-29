@@ -113,6 +113,7 @@ def prepare_matrix(worker, buf, modules, ref):
             label = "eco_small"
         if os.getenv("GC_MOE_SM90_ECO144_M"):
             label = "eco_m" + os.environ["GC_MOE_SM90_ECO144_M"]
+        label = os.getenv("SM90_ABS_ARM", label)
         path = Path(os.environ["GC_MOE_FIXED_DIR"]) / (label + "-layout.json")
         with path.open("x") as f:
             json.dump(layout, f)

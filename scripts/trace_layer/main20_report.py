@@ -86,13 +86,13 @@ def ep8_launch_policy(directory, eco, block_m=64):
     return "independent_plan" if historical + " independent_plan=True" in log else "shared_first"
 
 
-def arm_data(directory, bs, arm, sha, with_linear=False, linear_ep8=False, ep8_wa=2, ep8_mode=0, slot_budgets=False, trial_m=None):
+def arm_data(directory, bs, arm, sha, with_linear=False, linear_ep8=False, ep8_wa=2, ep8_mode=0, slot_budgets=False, trial_m=None, fine_auction=None):
     run = load(directory / "run.json")
     eco = arm.startswith("eco")
     local = int(run["controls"].get("GC_MOE_SOURCE_BATCH", "0"))
     block_m = routed_m(local) if local else 64
     if trial_m is not None:
-        require((local, arm) == (64, "eco") and trial_m in (16, 64)
+        require(local == 64 and eco and trial_m in (16, 64)
                 and run["controls"]["GC_MOE_SM90_ECO144_M"] == str(trial_m), "wrong ECO grid trial")
         block_m = trial_m
     if local:
@@ -125,7 +125,7 @@ def arm_data(directory, bs, arm, sha, with_linear=False, linear_ep8=False, ep8_w
     if slot_budgets:
         treatment["GC_MOE_EPLB_EXTRA_PER_RANK"] = str(SLOT_BUDGETS[arm])
     if local:
-        treatment["GC_MOE_ECO_FINE_AUCTION"] = str(int(eco))
+        treatment["GC_MOE_ECO_FINE_AUCTION"] = str(int(eco if fine_auction is None else fine_auction))
     for key, value in treatment.items():
         require(config.pop(key) == value, f"{arm}: wrong {key}")
     fixed = dict(

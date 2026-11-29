@@ -695,7 +695,7 @@ def main():
         if (window not in (500, 1000) or any(os.getenv(k) != '1' for k in required)
                 or not os.getenv('GC_MOE_FIXED_DIR') or not os.getenv('GC_MOE_STRICT_STATE_DIR')
                 or a.profile_out or a.profile_aligned_step or a.timing_tail_steps or a.fine_layers
-                or os.getenv('GC_MOE_FINE_TRACE') != ('1' if os.getenv('GC_BS256_TRACE_DIR') else '0') or os.getenv('GC_MEASURE_FLUSH') != '0'
+                or os.getenv('GC_MOE_FINE_TRACE') != ('1' if os.getenv('GC_BS256_TRACE_DIR') or os.getenv('SM90_ABS_TRIO') == '1' else '0') or os.getenv('GC_MEASURE_FLUSH') != '0'
                 or (a.seqs_per_rank not in ((4,8,16,32,64,128,256) if matrix else (32,)) or (a.warm_steps, a.measure_steps) != (window, window))):
             ap.error(f'long cost study requires two fixed, unprofiled {window}-step EP8 windows')
     if a.timing_tail_steps < 0 or (a.timing_tail_steps and
