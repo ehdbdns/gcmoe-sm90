@@ -76,6 +76,9 @@ class SM90GCMoERoleKernel:
         self.role = role
         self.shared_phase_start = 1 if role == 8 else 0
         self.shared_phase_end = 1 if role == 4 and schedule.split_shared else 2
+        self.shared_first_trace = getattr(config, "shared_dispatch_plan", False)
+        self.exchange_first = bool(self.shared_first_trace and schedule.split_shared
+                                   and config.plan_dispatch and config.eco_logical_experts)
         self.plan_dispatch = bool(getattr(config, "plan_dispatch", False))
         self.direct_route_scan = schedule.direct_route_scan
         self.ranks = config.ranks
@@ -173,6 +176,7 @@ class SM90GCMoERoleKernel:
         # driver's layer count (`GC_MOE_LAYERS`, default 40).
         self.n_layers = layout.n_layers
         self.long_cost = layout.long_cost
+        self.sample_tiles = layout.views["sample_tiles"].shape[0] if "sample_tiles" in layout.views else 0
         self.matrix = layout.matrix
         self.eplb_window = layout.eplb_window
         # [PULL-TRACE] Independent of ECO: measures the pull phase on the
@@ -322,6 +326,11 @@ class SM90GCMoERoleKernel:
             # That split is what lets the counts overlap the static tables.
             self.grid, self.threads = 1, 512
             self.smem = self.eco_smem if self.eco else 0
+        elif role == 9:
+            # Counting and peer index writes need no TMA staging. An exchange
+            # CTA can retire independently after the local publication barrier.
+            self.threads, self.smem = 128, 0
+            self.grid = min(schedule.grids[0], max(1, (config.tokens * self.topk + 127) // 128))
         elif role == 7:
             self.grid, self.threads, self.smem = 1, 32, 0
         elif role == 6:
@@ -2977,11 +2986,10 @@ class SM90GCMoERoleKernel:
         cute.arch.sync_threads()
 
     @cute.jit
-    def _dispatch(self, base: Uint64, peers: cute.Pointer, rank: Uint32,
-                   tokens: Uint32, stats: cute.Pointer, win: cute.Pointer, stream: cutlass.Constexpr):
+    def _dispatch_exchange(self, base: Uint64, peers: cute.Pointer, rank: Uint32,
+                   tokens: Uint32, stream: cutlass.Constexpr):
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
-        lane, warp = tid % 32, tid // 32
         peer_table = cute.make_tensor(peers, cute.make_layout((self.ranks,)))
         head = self._field(base, 'header', Uint32)
         epoch = ld_acquire_gpu_u32(head)
@@ -3009,7 +3017,8 @@ class SM90GCMoERoleKernel:
                 # Prime every min/max-reduced slot used by this call so a
                 # stale ring row can never win the reduction.
                 self._pull_tl_prime(base, epoch, 15)   # first routed task
-                self._pull_tl_prime(base, epoch, 16)   # shared start (min)
+                if cutlass.const_expr(not self.shared_first_trace):
+                    self._pull_tl_prime(base, epoch, 16)
                 self._pull_tl_prime(base, epoch, 19)   # CTA rendezvous (max)
                 self._pull_tl_prime(base, epoch, 20)   # push begin (min)
                 self._pull_tl_prime(base, epoch, 21)   # push end (max)
@@ -3191,6 +3200,23 @@ class SM90GCMoERoleKernel:
             # [PULL-TRACE] [3] kept for older analysers: same instant as [21].
             if cutlass.const_expr(not self.single_push):
                 self._pull_tl_write(base, epoch, 3, read_globaltimer())
+        if cutlass.const_expr(self.role == 9):
+            # The other CTAs may exit. A single small CTA can never monopolize
+            # the communication partition while waiting for the plan to land.
+            if block == 0 and tid == 0:
+                wait_epoch(self._field(base, 'eco_ready', Uint32) + 3, epoch + Uint32(1), False)
+
+    @cute.jit
+    def _dispatch(self, base: Uint64, peers: cute.Pointer, rank: Uint32,
+                   tokens: Uint32, stats: cute.Pointer, win: cute.Pointer, stream: cutlass.Constexpr):
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        lane, warp = tid % 32, tid // 32
+        peer_table = cute.make_tensor(peers, cute.make_layout((self.ranks,)))
+        head = self._field(base, 'header', Uint32)
+        epoch = ld_acquire_gpu_u32(head)
+        if cutlass.const_expr(not self.exchange_first):
+            self._dispatch_exchange(base, peers, rank, tokens, stream)
         # [ECO-SM90] The plan was already woken before the push; nothing to do
         # here any more.
         if cutlass.const_expr(not (self.single_push and stream)):
@@ -3700,6 +3726,10 @@ class SM90GCMoERoleKernel:
                     finished = atom_release_gpu_add_u32(head + 8, Uint32(1))
                 if finished == self.local - 1:
                     st_release_u32(head + 9, epoch, False)
+                    if cutlass.const_expr(self.sample_tiles):
+                        if epoch == self._field(base, 'sample_epoch', Uint32)[0]:
+                            pull_stamp = self._field(base, 'sample_pull_end', Uint64)
+                            pull_stamp[0] = read_globaltimer()
                     # [PULL-TRACE] pull end: the LAST local slot finished.
                     self._pull_tl_write(base, epoch, 5, read_globaltimer())
             if cutlass.const_expr(self.eco_trace and self.eco):
@@ -4637,6 +4667,9 @@ class SM90GCMoERoleKernel:
         if cutlass.const_expr(self.fine_trace):
             if cutlass.const_expr(self.role == 6):
                 _blk = Uint32(_blk) + Uint32(1000)
+        sample = Boolean(False)
+        if cutlass.const_expr(self.sample_tiles):
+            sample = epoch == self._field(base, 'sample_epoch', Uint32)[0]
         task_iter, data_iter = Uint32(0), Uint32(0)
         # [ECO-FINE] `epoch` above is stale for a resident CTA, so every
         # record below re-reads `eco_tl_step` instead.
@@ -4695,6 +4728,10 @@ class SM90GCMoERoleKernel:
                 if cutlass.const_expr(self.long_cost):
                     if tid == 128 and first_tile_ns == Uint64(0):
                         first_tile_ns = read_globaltimer()
+                sample_start = Uint64(0)
+                if cutlass.const_expr(self.sample_tiles):
+                    if sample and tid == 128:
+                        sample_start = read_globaltimer()
                 if phase == 1:
                     data_iter = self._select_persistent_tile(base, peers, slab, data_iter,
                                      expert, ntile, start, valid, sec1, clamp, True)
@@ -4704,6 +4741,14 @@ class SM90GCMoERoleKernel:
                 if cutlass.const_expr(self.long_cost):
                     if tid == 128:
                         last_tile_ns = read_globaltimer()
+                if cutlass.const_expr(self.sample_tiles):
+                    if sample and tid == 128:
+                        index = atom_add_u32(self._field(base, 'sample_count', Uint32), Uint32(1))
+                        if index < Uint32(self.sample_tiles):
+                            dest = self._field(base, 'sample_tiles', Uint64) + index * Uint32(3)
+                            dest[0] = Uint64(_blk)
+                            dest[1] = sample_start
+                            dest[2] = last_tile_ns
                 # [ABSTRACE] type 7 = that M block finished (same fields as 6).
                 if cutlass.const_expr(self.fine_trace):
                     if tid == Uint32(128):
@@ -5215,7 +5260,10 @@ class SM90GCMoERoleKernel:
         # routed CTAs get their first task.
         if cutlass.const_expr(self.pull_trace and self.shared_phase_start == 0):
             if cute.arch.thread_idx()[0] == 0:
-                self._pull_tl_min_first(base, ld_acquire_gpu_u32(head), 16)
+                if cutlass.const_expr(self.shared_first_trace):
+                    self._pull_tl_min(base, ld_acquire_gpu_u32(head), 16)
+                else:
+                    self._pull_tl_min_first(base, ld_acquire_gpu_u32(head), 16)
         for phase in cutlass.range_constexpr(self.shared_phase_start, self.shared_phase_end):
             tiles = self.shared_i // 128 if phase == 0 else self.hidden // 256
             running = True
@@ -5428,6 +5476,8 @@ class SM90GCMoERoleKernel:
                 self._pull_tl_max(base, epoch, 13)
             # [PHASES] [9] dropped: it duplicated [13] but as a plain store,
             # so a later CTA could overwrite the true exit.
+            if cutlass.const_expr(self.pull_trace and self.shared_first_trace):
+                self._pull_tl_prime(base, epoch + Uint32(1), 16)
             st_release_u32(head, epoch + Uint32(1), False)
 
     @cute.kernel
@@ -5440,7 +5490,7 @@ class SM90GCMoERoleKernel:
         call_epoch = Uint32(0)
         if cutlass.const_expr(self.long_cost):
             # Read this invocation's tag before combine can advance the header.
-            if cutlass.const_expr(self.role in (1, 4, 8, 5, 3, 7)):
+            if cutlass.const_expr(self.role in (1, 4, 8, 5, 3, 7, 9)):
                 call_epoch = ld_acquire_gpu_u32(self._field(base, 'header', Uint32))
                 if cutlass.const_expr(self.role != 3):
                     if cute.arch.thread_idx()[0] == 0:
@@ -5449,6 +5499,11 @@ class SM90GCMoERoleKernel:
                     if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == 0:
                         row = self._long_row(base, call_epoch)
                         row[4] = Uint64(call_epoch)
+        sample_role = Boolean(False)
+        if cutlass.const_expr(self.sample_tiles and self.role != 2):
+            sample_role = call_epoch == self._field(base, 'sample_epoch', Uint32)[0]
+            if sample_role and cute.arch.thread_idx()[0] == 0:
+                red_global_min_u64(self._field(base, 'sample_roles', Uint64) + self.role * 2, read_globaltimer())
         if cutlass.const_expr(self.plan_dispatch and self.eco and self.fine_trace and self.role in (1, 5)):
             if cute.arch.thread_idx()[0] == 0:
                 epoch = ld_acquire_gpu_u32(self._field(base, 'header', Uint32))
@@ -5480,6 +5535,14 @@ class SM90GCMoERoleKernel:
             alloc = cutlass.utils.SmemAllocator()
             slab = cute.recast_ptr(alloc.allocate(self.smem, 1024), dtype=Uint8)
             self._compute_shared(base, slab, tokens, sw1, ss1, sw2, ss2, clamp)
+        elif cutlass.const_expr(self.role == 9):
+            if cutlass.const_expr(self.fixed_route_order):
+                if self._field(base, 'replay_stream_mode', Uint32)[0] != Uint32(0):
+                    self._dispatch_exchange(base, peers, rank, tokens, True)
+                else:
+                    self._dispatch_exchange(base, peers, rank, tokens, False)
+            else:
+                self._dispatch_exchange(base, peers, rank, tokens, self.stream_blocks)
         elif cutlass.const_expr(self.role == 7):
             if cute.arch.thread_idx()[0] == 0:
                 epoch = ld_acquire_gpu_u32(self._field(base, 'header', Uint32))
@@ -5499,6 +5562,10 @@ class SM90GCMoERoleKernel:
                 if cute.arch.thread_idx()[0] == 0:
                     red_global_max_u64(self._long_row(base, call_epoch) + 3, read_globaltimer())
 
+        if cutlass.const_expr(self.sample_tiles and self.role != 2):
+            if sample_role and cute.arch.thread_idx()[0] == 0:
+                red_global_max_u64(self._field(base, 'sample_roles', Uint64) + self.role * 2 + 1, read_globaltimer())
+
     @cute.jit
     def __call__(self, workspace: cute.Pointer, peers: cute.Pointer, y: cute.Pointer,
                   w1: cute.Pointer, s1: cute.Pointer, sec1: cute.Pointer,
@@ -5511,4 +5578,4 @@ class SM90GCMoERoleKernel:
             grid=((1 if self.role == 5 else self.grid), 1, 1),
             block=(self.threads, 1, 1),
             max_number_threads=(self.threads, 1, 1),
-            min_blocks_per_mp=(4 if self.role == 3 else ((8 if self.threads == 128 else 4) if self.role == 1 else ((3 if self.max_m == 8 else 2) if self.role in (2, 4, 8) and not self.warp_specialized else (2 if self.role in (2, 4, 8) and self.max_m <= 32 else 1)))))
+            min_blocks_per_mp=(4 if self.role == 3 else ((8 if self.threads == 128 else 4) if self.role in (1, 9) else ((3 if self.max_m == 8 else 2) if self.role in (2, 4, 8) and not self.warp_specialized else (2 if self.role in (2, 4, 8) and self.max_m <= 32 else 1)))))

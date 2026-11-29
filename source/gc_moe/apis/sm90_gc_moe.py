@@ -71,6 +71,7 @@ class ValidatedCall:
     plan_dispatch: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_PLAN_DISPATCH", "1") == "1")
     split_shared_m: int = field(default_factory=_split_shared_m)
     split_shared: bool = field(default_factory=_split_shared)
+    shared_dispatch_plan: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_SHARED_DISPATCH_PLAN") == "1")
     eco_fine_auction: bool = field(default_factory=_fine_auction)
     tail_l1_priority: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_TAIL_L1") == "1")
     eco_peak_move: bool = field(default_factory=lambda: os.getenv("GC_MOE_SM90_PEAK_MOVE") == "1")

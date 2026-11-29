@@ -44,6 +44,9 @@ def register_live_rpc(worker, get_buffer):
         calls = steps * buf.layout.n_layers
         if buf.full_replays != steps or int(buf.header[0].item()) != buf.live_first + calls:
             raise ValueError("full-batch replay count or MoE epoch count differs")
+        if phase == "stats" and os.getenv("SM90_LIVE_24") == "1" and os.environ["GC_MOE_MATRIX_ARM"] == "vanilla":
+            # Native placement is fixed. This arm only needs the measurement window's counts.
+            return True
         epochs = torch.arange(buf.live_first, buf.live_first + calls, device=buf.buffer.device)
         ring = buf.placement_history
         rows = ring.index_select(0, epochs % len(ring))
@@ -72,6 +75,45 @@ def register_live_rpc(worker, get_buffer):
         np.savez(Path(directory) / f"s{offset:04}-r{buf.rank_idx}.npz", **data)
         return True
 
+    @torch.inference_mode()
+    def sample_start(self):
+        buf = get_buffer()
+        first = int(buf.header[0].item())
+        if (first - 1) % buf.layout.n_layers:
+            raise ValueError("sample does not start at layer zero")
+        buf.sample_count.zero_()
+        buf.sample_roles[:, 0].fill_(torch.iinfo(torch.int64).max)
+        buf.sample_roles[:, 1].zero_()
+        buf.sample_pull_end.zero_()
+        epoch = first + 8  # zero-based layer 8 in the next decode
+        buf.sample_epoch.fill_(epoch)
+        torch.cuda.synchronize()
+        buf.stop_sample_replay_count = count_graph_replays(buf, 8 * int(os.environ["GC_MOE_SOURCE_BATCH"]))
+        return epoch
+
+    @torch.inference_mode()
+    def sample_stop(self):
+        buf = get_buffer()
+        torch.cuda.synchronize()
+        buf.stop_sample_replay_count()
+        buf.sample_epoch.zero_()
+        return buf.full_replays
+
+    @torch.inference_mode()
+    def sample_end(self, epoch, directory):
+        buf = get_buffer()
+        if int(buf.header[0].item()) != epoch - 8 + buf.layout.n_layers:
+            raise ValueError("sample must cover one full 40-layer replay")
+        n = int(buf.sample_count.item())
+        if not 0 <= n <= len(buf.sample_tiles):
+            raise ValueError("sample tile buffer overflow")
+        if int(buf.pull_tl.view(256, -1)[epoch % 256, 0].item()) != epoch:
+            raise ValueError("sample slot counts belong to a different epoch")
+        np.savez(Path(directory) / f"sample-r{buf.rank_idx}.npz", epoch=epoch,
+                 roles=buf.sample_roles.cpu().numpy(), tiles=buf.sample_tiles[:n].cpu().numpy(),
+                 counts=buf.profile_slot_counts[epoch % 256].cpu().numpy(), pull_end=int(buf.sample_pull_end.item()))
+        return True
+
     def setup(self):
         from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import (
             prepared_matrix_price, prepared_peak_policy, prepared_routed_m, prepared_split_geometry, prepared_tail_l1_priority)
@@ -79,6 +121,8 @@ def register_live_rpc(worker, get_buffer):
         size = int(os.environ["GC_MOE_SOURCE_BATCH"])
         out = dict(rank=int(buf.rank_idx), slots=buf.physical // 8, m=prepared_routed_m(buf.layout, size),
                    geometry=prepared_split_geometry(buf.layout, size), ready_clocks=buf.layout.ready_clocks)
+        if os.getenv("SM90_LIVE_24") == "1":
+            out["launch_order"] = list(out["geometry"])
         if buf.eco:
             peak_move, second_min_gain = prepared_peak_policy(buf.layout, size)
             out.update(price=prepared_matrix_price(buf.layout, size), peak_move=peak_move, second_min_gain=second_min_gain,
@@ -88,3 +132,6 @@ def register_live_rpc(worker, get_buffer):
     worker._gc_live_begin = begin
     worker._gc_live_end = end
     worker._gc_live_setup = setup
+    worker._gc_live_sample_start = sample_start
+    worker._gc_live_sample_stop = sample_stop
+    worker._gc_live_sample_end = sample_end

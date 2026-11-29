@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# One shared H20 EP8 group, fifteen independently generated arms. Reuse completed rows.
+# Live H20 EP8 sweeps and targeted peak studies. Reuse completed rows.
 set -eo pipefail
 sizes=(32 64 128 256 512)
 arms=(vanilla rr eco)
 peak_study=0
 second_study=0
-if [[ $# == 3 && $2 == --peak-study && $3 =~ ^(128|256)$ ]]; then
+live24=0
+if [[ $# == 3 && $2 == --live24 && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
+  sizes=("$3")
+  arms=(vanilla rr eco8 eco12)
+  live24=1
+elif [[ $# == 3 && $2 == --peak-study && $3 =~ ^(128|256)$ ]]; then
   sizes=("$3")
   arms=(rr eco eco_peak)
   peak_study=1
@@ -15,7 +20,7 @@ elif [[ $# == 2 && $2 == --second-peak ]]; then
   peak_study=1
   second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --live24 BS]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
@@ -24,9 +29,10 @@ flock -n 8 || { echo 'another launcher is using this job'; exit 2; }
 stamp="live15-peak2"
 if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
 if (( second_study )); then stamp="second-peak-256"; fi
+if (( live24 )); then stamp="live24-shared-dispatch-plan"; fi
 if [[ -f $job/mode ]]; then
   [[ $(cat "$job/mode") == "$stamp" ]] || { echo "job belongs to another experiment" >&2; exit 2; }
-elif (( peak_study )) && [[ -e $job/measurement.sha ]]; then
+elif (( peak_study || live24 )) && [[ -e $job/measurement.sha ]]; then
   echo 'peak study needs its own job directory' >&2; exit 2
 else
   echo "$stamp" > "$job/mode"
@@ -59,6 +65,7 @@ export GC_MOE_ECO_ROUNDS=1 GC_MOE_ECO_COLD_ROUNDS=6 GC_MOE_ECO_MAX_COPIES=8 GC_M
 export GC_MOE_MB_CLAIM=1 GC_MOE_SM90_PULL_TMA=1 GC_MOE_SM90_STREAM_M_BLOCKS=1 GC_MOE_BLOCK_M_FORCE=0
 export GC_MOE_LONG_COST=1 GC_MOE_STEP_PROFILE=1 GC_MOE_ECO_TRACE=1 GC_MOE_PULL_TRACE=1 GC_MOE_FINE_TRACE=0
 export GC_MOE_IR_STEP=0 GC_MOE_LAYERS=40 GC_MOE_NO_PREFETCH=1 GC_MEASURE_LOAD=0
+if (( live24 )); then export SM90_LIVE_24=1 GC_MOE_SM90_SHARED_DISPATCH_PLAN=1; fi
 py="$GC_ENV/bin/python"
 report=scripts/sm90/live_grid_report.py
 exec 9>/home/admin/workspace/aop_lab/app_source/sm90_persist_20261123/h20-eight.lock
@@ -94,17 +101,18 @@ for size in "${sizes[@]}"; do
   export GC_MOE_CAPACITY=$MAX_BATCHED GC_MOE_BOUND=$MAX_BATCHED
   for variant in "${arms[@]}"; do
     arm=$variant
-    export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=0 GC_MOE_SM90_READY_CLOCKS=$peak_study
+    export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=0 GC_MOE_SM90_READY_CLOCKS=$((peak_study || live24))
     # The live ECO arm uses two peak moves. The study's ECO and eco_peak
     # controls explicitly select zero and one move, respectively.
-    if [[ $variant == eco_peak || $variant == eco_peak2 || ( $variant == eco && $peak_study == 0 ) ]]; then
+    if [[ $variant == eco8 || $variant == eco12 || $variant == eco_peak || $variant == eco_peak2 || ( $variant == eco && $peak_study == 0 ) ]]; then
       arm=eco
       export GC_MOE_SM90_PEAK_MOVE=1
       if [[ $variant != eco_peak ]]; then export GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7; fi
     fi
     dst="$job/bs$size/$variant"
     mkdir -p "$dst"
-    if [[ -s $dst/row.json ]]; then continue; fi
+    if [[ -s $dst/row.json || ( $live24 == 1 && -s $dst/oom.txt ) ]]; then continue; fi
+    if (( live24 )); then export SM90_LIVE_ARM=$variant; fi
     if [[ ! -s $dst/run.json ]]; then
       for saved in "$dst"/attempt-*/run.json; do
         [[ -s $saved ]] || continue
@@ -118,27 +126,53 @@ for size in "${sizes[@]}"; do
       export GC_MOE_EPLB_EXTRA_PER_RANK=0 GC_MOE_SM90_TAIL_L1=0
       if [[ $arm != vanilla ]]; then export GC_MOE_EPLB=1 GC_MOE_EPLB_NO_REARRANGE=0 GC_MOE_EPLB_EXTRA_PER_RANK=1; fi
       if [[ $arm == eco ]]; then export GC_MOE_ECO=1 GC_MOE_EPLB_EXTRA_PER_RANK=8 GC_MOE_SM90_TAIL_L1=1; fi
+      if [[ $variant == eco12 ]]; then export GC_MOE_EPLB_EXTRA_PER_RANK=12; fi
       attempt=$(mktemp -d "$dst/attempt-XXXXXXXX")
+      ln -sfn "$(basename "$attempt")" "$dst/last-attempt"
       acquire
       echo "$(date -Is) starting BS$size/rank $arm on eight idle H20s"
       rc=0
-      "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 || rc=$?
+      if (( live24 )); then
+        # vLLM may leave workers after a CUDA OOM. Isolate this attempt so
+        # those workers cannot indefinitely block the next idle-GPU check.
+        set +m
+        setsid "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 &
+        arm_pid=$!
+        wait "$arm_pid" || rc=$?
+        if kill -0 -- "-$arm_pid" 2>/dev/null; then
+          kill -TERM -- "-$arm_pid" 2>/dev/null || true
+          for _ in {1..10}; do kill -0 -- "-$arm_pid" 2>/dev/null || break; sleep 1; done
+          kill -KILL -- "-$arm_pid" 2>/dev/null || true
+        fi
+      else
+        "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 || rc=$?
+      fi
       flock -u 9
       echo "$rc" > "$attempt/exit-code.txt"
-      if (( rc )); then echo "failed: $attempt/runner.log"; continue; fi
+      if (( rc )); then
+        echo "failed: $attempt/runner.log"
+        if [[ ! -s $attempt/run.json ]]; then
+          if (( live24 )) && grep -Ei -m1 '(CUDA|torch([.]cuda)?[.]OutOfMemoryError|cudaErrorMemoryAllocation).*out of memory|CUDA_ERROR_OUT_OF_MEMORY|torch([.]cuda)?[.]OutOfMemoryError|cudaErrorMemoryAllocation|no available memory for (the )?cache blocks' "$attempt/runner.log" > "$attempt/oom-match.txt"; then
+            cp "$attempt/oom-match.txt" "$dst/oom.txt"
+          fi
+          continue
+        fi
+      fi
       # Atomic pointer to the completed arm; a later report retry consumes the same files.
       ln -sfn "$(basename "$attempt")" "$dst/finished"
       ln -sfn finished/run.json "$dst/run.json"
     fi
     if "$py" "$report" arm "$dst/finished"; then
       ln -sfn finished/row.json "$dst/row.json"
-      if (( ! peak_study )); then "$py" "$report" merge "$job"; fi
+      if (( ! peak_study && ! live24 )); then "$py" "$report" merge "$job"; fi
     else
       echo "offline report needs attention: $dst/finished"
     fi
   done
 done
-if (( second_study )); then
+if (( live24 )); then
+  CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_bs_receipt.py "$job" "${sizes[0]}"
+elif (( second_study )); then
   CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --second-peak
 elif (( peak_study )); then
   for variant in "${arms[@]}"; do test -s "$job/bs${sizes[0]}/$variant/row.json" || exit 1; done

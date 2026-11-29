@@ -209,13 +209,16 @@ class _ChildGraph:
         # [ECO-SM90] role 5 = ECO plan (one CTA, runs beside dispatch/compute).
         # [SM-REUSE] Enumerating the legal role tuples did not scale: adding
         # role 6 (a compute helper that shares the dispatch context) doubles the
-        # set again. Check the INVARIANTS instead -- dispatch first, finalize
-        # last, everything else unique and known.
+        # set again. Check the root prefix, unique roles and the final join.
         _r = tuple(x.role for x in binaries)
-        prefix = (5, 7, 1) if owner.plan_dispatch else (1,)
+        if _r[:1] == (4,):
+            prefix = (4, 9, 5, 1) if owner.plan_dispatch else (4, 1)
+        else:
+            prefix = (5, 7, 1) if owner.plan_dispatch else (1,)
+        allowed = {1, 2, 3, 4, 5, 6, 8}.union(prefix)
         if (_r[:len(prefix)] != prefix or _r[-1] != 3
                 or len(set(_r)) != len(_r)
-                or not set(_r) <= ({1, 2, 3, 4, 5, 6, 7, 8} if owner.plan_dispatch else {1, 2, 3, 4, 5, 6, 8})):
+                or not set(_r) <= allowed):
             raise ValueError(f'unexpected SM90 role order {_r} for plan_dispatch={owner.plan_dispatch}')
         if len(arguments) != len(binaries):
             raise ValueError('expected one argument vector per role')
@@ -242,7 +245,7 @@ class _ChildGraph:
                 # heuristics) so both can be resident at the same time.
                 # [SM-REUSE] role 6 must live in the DISPATCH green context
                 # (contexts[0]) so it inherits those 6 SMs once pull is done.
-                _ctx_idx = 0 if binary.role in (1, 6, 7) else 1
+                _ctx_idx = 0 if binary.role in (1, 6, 7, 9) else 1
                 if binary.role == 5 and owner.plan_dispatch:
                     _ctx_idx = 0
                 params.kernel.ctx = owner.contexts[_ctx_idx]
@@ -252,7 +255,8 @@ class _ChildGraph:
                 params.kernel.blockDimY = params.kernel.blockDimZ = 1
                 params.kernel.sharedMemBytes = binary.smem_bytes
                 params.kernel.kernelParams = arguments[index].pointer
-                # Dispatch can start once the communication plan is resident. A compute policy may
+                # Pull may require a resident plan. The early exchange is an independent root.
+                # A compute policy may
                 # retire local SE before routed begins; its original device
                 # queues still acquire every required dispatch publication.
                 # Finalize/cleanup always joins every local producer.

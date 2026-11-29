@@ -1,6 +1,6 @@
 """H20 legacy upstream M selection for the supported per-source workloads."""
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
-SIZES = (8, 16, 32, 64, 128, 256, 512)
+SIZES = (8, 16, 32, 64, 128, 256, 512, 1024)
 
 
 def routed_m(local):

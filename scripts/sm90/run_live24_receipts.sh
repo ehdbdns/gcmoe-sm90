@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# The compute checkout is pinned. Only the dedicated receipt checkout follows main.
+set -euo pipefail
+repo=$(git rev-parse --show-toplevel)
+job=$(realpath -e "${1:?pass the job directory}")
+pub=$(realpath -e "${2:?pass its separate publishing worktree}")
+[[ "$pub" != "$repo" && -f "$pub/.git" ]]
+cd "$repo"
+exec 7>"$job/live24-series.lock"
+flock -n 7 || { echo "This series is already running."; exit 2; }
+
+publish() (
+  set -eu
+  bs=$1
+  src="$job/receipts/bs$bs"
+  archive="docs/trace_executor_20261119/sm90_shared_dispatch_live24_results/bs$bs"
+  reply="docs/trace_handover_20261119/REPLY_SM90_SHARED_DISPATCH_BS$bs.md"
+  test -s "$src/status.json" || exit 1
+  cd "$pub" || exit 1
+  git fetch origin main || exit 1
+  git rebase origin/main || { git rebase --abort || true; return 1; }
+  mkdir -p "$archive" || exit 1
+  cp -a "$src/." "$archive/" || exit 1
+  cp "$src/README.md" "$reply" || exit 1
+  printf '\n[该档完整主表、状态和逐 rank 诊断](../../%s/)\n' "$archive" >> "$reply" || exit 1
+  git add -- "$archive" "$reply" || exit 1
+  if ! git diff --cached --quiet; then
+    git commit -m "[SM90] Report four H20 arms at BS$bs per rank" || exit 1
+  fi
+  git push origin HEAD:main || exit 1
+  git rev-parse HEAD > "$job/receipts/bs$bs.published"
+)
+sizes=(32 64 128 256 512 1024)
+for bs in "${sizes[@]}"; do
+  if [[ -s "$job/receipts/bs$bs.published" ]]; then continue; fi
+  if [[ ! -s "$job/receipts/bs$bs/status.json" ]]; then
+    bash scripts/sm90/run_live_grid.sh "$job" --live24 "$bs" 2>&1 | tee -a "$job/bs$bs-launcher.log" || {
+      echo "BS$bs launcher failed; preserving its log and continuing."
+    }
+  fi
+  if ! publish "$bs"; then echo "BS$bs receipt pending; continuing on the compute checkout."; fi
+done
+rc=0
+for bs in "${sizes[@]}"; do
+  if [[ ! -s "$job/receipts/bs$bs.published" ]]; then publish "$bs" || rc=1; fi
+done
+exit "$rc"

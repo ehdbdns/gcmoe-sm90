@@ -117,8 +117,15 @@ def _role_specs(config, layout, schedule, has_stats):
         roles = roles[:-1] + (6,) + roles[-1:]
     if eco and config.plan_dispatch:
         roles = (5, 7) + tuple(role for role in roles if role != 5)
+    if config.shared_dispatch_plan and schedule.split_shared:
+        # Independent roots. Role 9 sends the normal source indices; role 1
+        # consumes them after exchange and plan residency. No edge from shared.
+        if eco and config.plan_dispatch:
+            roles = (4, 9, 5, 1) + tuple(r for r in roles if r not in (4, 5, 7, 1))
+        else:
+            roles = (4, 1) + tuple(r for r in roles if r not in (4, 1))
     if os.getenv("GC_MOE_EP8_LINEAR") == "1" and config.tokens == int(os.getenv("GC_MOE_SOURCE_BATCH") or os.environ["GC_MOE_MATRIX_BS"]):
-        print(f"[ep8] M={schedule.tile_m} roles={roles} launch_order=original", flush=True)
+        print(f"[ep8] M={schedule.tile_m} roles={roles}", flush=True)
     if os.getenv("SM90_SIX_ARM") == "1":
         print(f"[six] GC M={schedule.tile_m} roles={roles}", flush=True)
         if config.tokens == 256 and (config.split_shared or not shared):
@@ -166,6 +173,10 @@ def _role_specs(config, layout, schedule, has_stats):
             specs.append((k, (6, _sched6.smem[1],
                               _sched6.threads[1], _grid6, ())))
             continue
+        if role == 9:
+            exchange = SM90GCMoERoleKernel(config, layout, role, schedule, has_stats)
+            specs.append((exchange, (role, 0, exchange.threads, exchange.grid, ())))
+            continue
         if role == 7:
             gate = SM90GCMoERoleKernel(config, layout, role, schedule, has_stats)
             specs.append((gate, (role, gate.smem, gate.threads, gate.grid, ())))
@@ -186,7 +197,7 @@ def _role_specs(config, layout, schedule, has_stats):
                                     routed_n_factor=routed.n_factor if role == 2 else 1)
         wait_for = (4,) if config.shared_experts and role == 2 and (schedule.split_shared or schedule.tile_m >= 32) else ()
         if role == 1 and eco and config.plan_dispatch:
-            wait_for = (7,)
+            wait_for = (9,) if 9 in roles else (7,)
         launch_after = ()
         if role == 8:
             if role_schedule.grids[1] < schedule.compute_sms:

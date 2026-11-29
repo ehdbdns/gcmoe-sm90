@@ -44,6 +44,14 @@ def main():
         assert (schedule.grids[0], schedule.smem[0]) == (20 if conf.plan_dispatch else 24, 43008)
         specs = _role_specs(conf, stream, schedule, True)
         assert [spec[0] for _, spec in specs] == ([5, 7, 1, 4, 8, 2, 3] if conf.plan_dispatch else [1, 4, 8, 2, 5, 3])
+        early = replace(conf, shared_dispatch_plan=True, plan_dispatch=True, eco_peak_move=True,
+                        eco_second_min_gain=7, tail_l1_priority=True)
+        new = {s[0]: (k, s) for k, s in _role_specs(early, stream, get_sm90_role_config(early, context), True)}
+        assert list(new) == [4, 9, 5, 1, 8, 2, 3]
+        assert all(new[r][1][4:] == ((),) for r in (4, 9, 5))
+        assert new[9][0].exchange_first and new[1][0].exchange_first
+        assert new[1][1][4:] == ((9,),) and new[2][1][4:] == ((4,),)
+        assert new[5][0].peak_move and new[5][0].second_min_gain == 7 and new[2][0].tail_l1_priority
         by_role = {spec[0]: (kernel, spec) for kernel, spec in specs}
         l1, l2 = by_role[4][0], by_role[8][0]
         assert (l1.max_m, l1.shared_phase_end, l2.max_m, l2.shared_phase_start) == (32, 1, 32, 1)

@@ -58,6 +58,8 @@ class SM90GCSymmBuffer:
         if self.layout.fixed_route_order:
             self.route_ordinal.fill_(-1)
         self.header[0] = 1
+        if self.layout.pull_trace and _os.environ.get("GC_MOE_SM90_SHARED_DISPATCH_PLAN") == "1":
+            self.pull_tl.view(256, -1)[:, 16].fill_(-1)
         # [ECO-FINE-FLOOR] Arm the fine event log BEFORE the first forward.
         #
         # `fine_ctr` is monotonic and `fine_tl` holds 65536 records, so if the

@@ -55,6 +55,7 @@ class SM90GCBufferLayout:
     fixed_route_order: bool = field(init=False)
     long_cost: bool = field(init=False)
     ready_clocks: bool = field(init=False)
+    sample_source_rows: int = field(init=False)
     eplb_window: int = field(init=False)
     matrix: bool = field(init=False)
     auction_granularity_audit: bool = field(init=False)
@@ -68,6 +69,9 @@ class SM90GCBufferLayout:
         width = int(os.environ.get('GC_MOE_ECO_MAX_COPIES', str(ranks))) if self.eco else 0
         if self.eco and not 1 <= width <= 32:
             raise ValueError('GC_MOE_ECO_MAX_COPIES must fit the 32-entry EcoMeta row')
+        sample_rows = (int(os.environ["GC_MOE_SOURCE_BATCH"]) * ranks * topk
+                       if os.getenv("SM90_LIVE_24") == "1" else 0)
+        object.__setattr__(self, "sample_source_rows", sample_rows)
         object.__setattr__(self, 'n_layers', layers)
         object.__setattr__(self, 'eco_per_layer', self.eco and os.environ.get('GC_MOE_ECO_PER_LAYER', '1') == '1')
         object.__setattr__(self, 'eco_max_copies', min(width, ranks))
@@ -346,6 +350,18 @@ class SM90GCBufferLayout:
             # plus two atomic counters used to elect "the last CTA to leave"
             # (rows 254 and 255, column 10/11), so no header slot is needed.
             reserve('pull_tl', (256 * max(32, 24 + ranks),), 'int32', 4)
+
+        if self.sample_source_rows:
+            if not self.long_cost or not self.pull_trace or not self.step_profile:
+                raise ValueError("live24 tail sample requires long cost, pull trace and step profile")
+            # One post-measurement layer. All source rows could target this rank;
+            # ceil(sum rows/M) plus one partial block per slot bounds both phases.
+            tiles = ((self.sample_source_rows + 15) // 16 + local) * (intermediate // 128 + hidden // 256)
+            reserve("sample_epoch", (1,), "int32", 4)
+            reserve("sample_count", (1,), "int32", 4)
+            reserve("sample_tiles", (tiles, 3), "int64", 8)
+            reserve("sample_roles", (10, 2), "int64", 8)
+            reserve("sample_pull_end", (1,), "int64", 8)
 
         if self.long_cost:
             # One row for every layer in 1000 decode steps; reset outside the timed window.

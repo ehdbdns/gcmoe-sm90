@@ -9,6 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "trace_layer"))
 from main20_report import metrics, routed_m
+from source_batch import SLOT_BUDGETS
 
 SIZES = (32, 64, 128, 256, 512)
 SLOTS = {"vanilla": 0, "rr": 1, "eco": 8}
@@ -17,12 +18,19 @@ SLOTS = {"vanilla": 0, "rr": 1, "eco": 8}
 def summarize(directory):
     run = json.loads((directory/"run.json").read_text())
     size, arm = run["bs_per_rank"], run["arm"]
+    variant = run.get("variant", arm)
+    extra = SLOT_BUDGETS[variant] if "variant" in run else SLOTS[arm]
     batch, m = 8 * size, routed_m(size)
     for r, setup in enumerate(sorted(run["setup"], key=lambda s: s["rank"])):
         geo = setup["geometry"]
-        if (setup["rank"] != r or setup["slots"] != 48 + SLOTS[arm] or setup["m"] != m
+        if (setup["rank"] != r or setup["slots"] != 48 + extra or setup["m"] != m
                 or geo["2"] != [144 if m <= 32 else 72, 384] or "4" not in geo or "8" not in geo):
             raise ValueError(f"unexpected rank {r} setup: {setup}")
+        if "variant" in run:
+            expected_order = [4, 9, 5, 1, 8, 2, 3] if arm == "eco" else [4, 1, 8, 2, 3]
+            if setup["launch_order"] != expected_order or (arm == "eco" and (
+                    not setup["peak_move"] or setup["second_min_gain"] != 7)):
+                raise ValueError("unexpected shared/dispatch/plan order or peak policy")
         if arm == "eco" and (not setup["tail_l1"] or setup["price"] != {"mode": 0, "slack": 27 + m}
                              or geo["5"][0] != 1 or geo["1"][0] != 20):
             raise ValueError("incorrect ECO role or linear price")
@@ -38,13 +46,14 @@ def summarize(directory):
         if end != 1000:
             raise ValueError(f"invalid {phase} window")
     counts, clocks, auctions = [], [], []
+    repair_totals = np.zeros(3, dtype=np.int64)
     for s in blocks:
         rows, tags = s["steps"] * 40, s["first_epoch"]
         q, c = [], []
         for rank in range(8):
             with np.load(directory/f"s{s['offset']:04}-r{rank}.npz") as d:
                 v, t = d["counts"], d["clocks"]
-                if (v.shape != (rows, 48 + SLOTS[arm]) or t.shape != (rows, 6)
+                if (v.shape != (rows, 48 + extra) or t.shape != (rows, 6)
                         or not np.array_equal(t[:, 4], np.arange(tags, tags + rows))):
                     raise ValueError("missing rank, slot or clock row")
                 q.append(v)
@@ -55,6 +64,14 @@ def summarize(directory):
                         raise ValueError("invalid device auction counters")
                     if rank == 0:
                         auctions.append(bids)
+                        if "variant" in run:
+                            packed = d["ready"][:, 3].astype(np.uint64)
+                            gains = packed & np.uint64(0xffffffff)
+                            second = packed >> np.uint64(32)
+                            if np.any((second > 0) & (gains == 0)) or np.any((second > 1) & (second < 8)):
+                                raise ValueError("invalid second peak repair")
+                            repair_totals += [np.count_nonzero(gains), np.count_nonzero(second),
+                                              np.count_nonzero(second > 1)]
                     elif not np.array_equal(auctions[-1], bids):
                         raise ValueError("inconsistent distributed auction")
         counts.append(np.stack(q, axis=1))
@@ -72,7 +89,7 @@ def summarize(directory):
     if not active[calls, slow].all():
         raise ValueError("slow rank has no routed work")
     step_ms = 1000 * sum(b["elapsed_s"] for b in blocks) / sum(b["steps"] for b in blocks)
-    row = dict(bs_per_rank=size, global_streams=batch, arm=arm, extra_slots=SLOTS[arm], block_m=m,
+    row = dict(bs_per_rank=size, global_streams=batch, arm=variant, extra_slots=extra, block_m=m,
                compute_ctas=run["setup"][0]["geometry"]["2"][0], continuous_kv=run["continuous_kv"],
                cohorts=len(run["prefill_steps"]), stats_steps=1000, measure_steps=1000,
                moe_us=float(graph.max(1).mean()), vs_native_pct=None, vs_rr_pct=None, step_ms=step_ms,
@@ -83,6 +100,11 @@ def summarize(directory):
                peak_active_slots=float((q > 0).sum(-1).max(1).mean()), routed_mae_pp=None,
                routed_top2_pct=None, predicted_slowest_gap_us=None,
                offers=None, accepts=None, accepts_per_call=None, zero_accept_calls=None)
+    if "variant" in run:
+        for key, value in zip(("first_repairs", "second_scans", "second_repairs"), repair_totals):
+            row[key] = int(value) if arm == "eco" else None
+        row.update(routed_peak_us=float(routed.max(1).mean()), routed_mean_us=float(routed.mean()),
+                   routed_excess_pct=float(100*(routed.max(1).mean()/routed.mean()-1)))
     if arm == "eco":
         price = tokens + 26 * ((q + m - 1) // m).sum(-1) + (q > 0).sum(-1)
         if not np.array_equal(price, c[..., 5]):

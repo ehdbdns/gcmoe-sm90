@@ -18,13 +18,17 @@ if os.environ.get("SM90_LIVE_GRID") == "1":
 def short_prompts(records, count, width=32):
     # Keep distinct real token sequences even when several prompts share a system prefix.
     result = {}
-    for offset in range(0, max(map(len, records)), width):
-        for row in records:
-            part = tuple(row[offset:offset + width])
-            if len(part) == width:
-                result.setdefault(part, None)
-            if len(result) == count:
-                return list(map(list, result))
+    longest = max(map(len, records), default=0)
+    # Keep the original non-overlapping fragments first. A large batch may
+    # need other distinct contiguous slices from the same real records.
+    for start in range(width):
+        for offset in range(start, longest - width + 1, width):
+            for row in records:
+                part = tuple(row[offset:offset + width])
+                if len(part) == width:
+                    result.setdefault(part, None)
+                if len(result) == count:
+                    return list(map(list, result))
     raise ValueError(f"dataset supplies only {len(result)} distinct {width}-token prompts")
 
 
@@ -156,10 +160,33 @@ def run(folder):
         if phase == "stats" and arm != "vanilla":
             if engine.collective_rpc("_gc_moe_rearrange") != [True] * 8:
                 raise ValueError("EPLB did not install the learned per-layer placement")
-    meta.update(prefill_steps=prefill, continuous_kv=serial == 1)
+    meta.update(prefill_steps=list(prefill), continuous_kv=serial == 1)
+    if os.environ.get("SM90_LIVE_24") == "1":
+        meta["variant"] = os.environ["SM90_LIVE_ARM"]
     with (folder/"run.json.tmp").open("w") as f:
         json.dump(meta, f, indent=2)
     (folder/"run.json.tmp").replace(folder/"run.json")
+    if "variant" in meta:
+        # The timed row is durable before the extra decode. Sample the resident
+        # cohort if possible, or refresh once on the same placement and batch.
+        for attempt in range(2):
+            if attempt:
+                start_cohort()
+            epochs = engine.collective_rpc("_gc_live_sample_start")
+            if len(epochs) != 8 or len(set(epochs)) != 1:
+                raise ValueError("ranks disagree on the sample epoch")
+            scheduled.clear()
+            try:
+                output = engine.step()
+            finally:
+                replays = engine.collective_rpc("_gc_live_sample_stop")
+            if scheduled == [(total, 0)] and len(output) == total and replays == [1] * 8:
+                engine.collective_rpc("_gc_live_sample_end", args=(epochs[0], str(folder)))
+                (folder/"sample.json").write_text(json.dumps(dict(layer=8, epoch=epochs[0],
+                    refreshed_cohort=bool(attempt), after_measured_steps=1000)))
+                break
+        else:
+            raise ValueError("post-measurement diagnostic could not capture a full batch")
 
 
 if __name__ == "__main__":
