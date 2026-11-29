@@ -1,0 +1,46 @@
+exit=1
+(MainProcess pid=1528816) INFO 11-30 05:48:50 [loggers.py:191] Engine 000: Iteration(502): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 616.04 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:50 [loggers.py:191] Engine 000: Iteration(503): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 615.44 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:51 [loggers.py:191] Engine 000: Iteration(504): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 614.99 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:51 [loggers.py:320] Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 2340.7 tokens/s, Running: 1659 reqs, Waiting: 6533 reqs, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:52 [loggers.py:191] Engine 000: Iteration(505): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 614.55 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:52 [loggers.py:191] Engine 000: Iteration(506): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 616.01 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:53 [loggers.py:191] Engine 000: Iteration(507): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 615.45 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:54 [loggers.py:191] Engine 000: Iteration(508): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 615.42 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:55 [loggers.py:191] Engine 000: Iteration(509): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 615.82 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:55 [loggers.py:191] Engine 000: Iteration(510): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 615.54 ms, GPU KV cache usage: 100.0%
+(MainProcess pid=1528816) INFO 11-30 05:48:56 [loggers.py:191] Engine 000: Iteration(511): 0 context requests, 0 context tokens, 1659 generation requests, 1659 generation tokens, iteration elapsed time: 614.85 ms, GPU KV cache usage: 100.0%
+Traceback (most recent call last):
+  File "/mnt/fuse/sm90-shared-dispatch-24-180c1be8/code/scripts/sm90/live_grid.py", line 193, in <module>
+    run(Path(sys.argv[1]).resolve())
+  File "/mnt/fuse/sm90-shared-dispatch-24-180c1be8/code/scripts/sm90/live_grid.py", line 107, in run
+    start_cohort()
+  File "/mnt/fuse/sm90-shared-dispatch-24-180c1be8/code/scripts/sm90/live_grid.py", line 98, in start_cohort
+    raise RuntimeError(f"prefill did not reach {total} live streams within {steps} steps")
+RuntimeError: prefill did not reach 8192 live streams within 512 steps
+(MainProcess pid=1528816) INFO 11-30 05:48:56 [multiproc_executor.py:474] [shutdown] Executor: waiting for worker exit count=8
+(Worker_TP0_EP0 pid=1529366) INFO 11-30 05:48:56 [multiproc_executor.py:838] Parent process exited, terminating worker queues
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+(MainProcess pid=1528816) WARNING 11-30 05:49:01 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+(MainProcess pid=1528816) WARNING 11-30 05:49:05 [multiproc_executor.py:496] [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8
+/opt/conda310/lib/python3.10/multiprocessing/resource_tracker.py:224: UserWarning: resource_tracker: There appear to be 2 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+/opt/conda310/lib/python3.10/multiprocessing/resource_tracker.py:224: UserWarning: resource_tracker: There appear to be 1 leaked shared_memory objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '

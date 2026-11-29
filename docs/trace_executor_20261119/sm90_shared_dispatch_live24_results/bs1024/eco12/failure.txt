@@ -1,0 +1,47 @@
+exit=1
+ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization` when initializing the engine (this flag also controls CPU memory reservation on the CPU backend, despite its name). See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.
+(Worker_TP0_EP0 pid=1583448) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP4_EP4 pid=1584796) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP3_EP3 pid=1584396) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP7_EP7 pid=1585794) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP1_EP1 pid=1583746) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP5_EP5 pid=1585174) INFO 11-30 06:16:41 [model_runner.py:1087] Graph capturing finished in 8 secs, took 3.76 GiB
+(Worker_TP4_EP4 pid=1584796) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP2_EP2 pid=1584019) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP0_EP0 pid=1583448) INFO 11-30 06:16:42 [gpu_worker.py:692] Available KV cache memory: -7.01 GiB
+(Worker_TP0_EP0 pid=1583448) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP6_EP6 pid=1585465) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP3_EP3 pid=1584396) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP7_EP7 pid=1585794) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP1_EP1 pid=1583746) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(Worker_TP5_EP5 pid=1585174) INFO 11-30 06:16:42 [gpu_worker.py:707] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8605 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9395. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+Traceback (most recent call last):
+  File "/mnt/fuse/sm90-shared-dispatch-24-180c1be8/code/scripts/sm90/live_grid.py", line 193, in <module>
+    run(Path(sys.argv[1]).resolve())
+  File "/mnt/fuse/sm90-shared-dispatch-24-180c1be8/code/scripts/sm90/live_grid.py", line 55, in run
+    llm = LLM(model=os.environ["MODEL"], tensor_parallel_size=8, enable_expert_parallel=True,
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/entrypoints/llm.py", line 344, in __init__
+    self.llm_engine = LLMEngine.from_engine_args(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/llm_engine.py", line 185, in from_engine_args
+    return cls(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/llm_engine.py", line 111, in __init__
+    self.engine_core = EngineCoreClient.make_client(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/core_client.py", line 133, in make_client
+    return InprocClient(vllm_config, executor_class, log_stats)
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/core_client.py", line 363, in __init__
+    self.engine_core = EngineCore(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/core.py", line 151, in __init__
+    kv_cache_config = self._initialize_kv_caches(vllm_config)
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/tracing/otel.py", line 175, in sync_wrapper
+    return func(*args, **kwargs)
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/engine/core.py", line 320, in _initialize_kv_caches
+    kv_cache_configs = get_kv_cache_configs(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/core/kv_cache_utils.py", line 2795, in get_kv_cache_configs
+    _check_enough_kv_cache_memory(
+  File "/home/admin/workspace/aop_lab/app_source/gc_moe_rtp_ep8_20261031/env3/lib/python3.10/site-packages/vllm/v1/core/kv_cache_utils.py", line 905, in _check_enough_kv_cache_memory
+    raise ValueError(
+ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization` when initializing the engine (this flag also controls CPU memory reservation on the CPU backend, despite its name). See https://docs.vllm.ai/en/latest/configuration/conserving_memory/ for more details.
+(Worker_TP0_EP0 pid=1583448) INFO 11-30 06:16:42 [multiproc_executor.py:838] Parent process exited, terminating worker queues
+(MainProcess pid=1582898) INFO 11-30 06:16:42 [multiproc_executor.py:474] [shutdown] Executor: waiting for worker exit count=8
+(MainProcess pid=1582898) WARNING 11-30 06:16:47 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+(MainProcess pid=1582898) WARNING 11-30 06:16:51 [multiproc_executor.py:496] [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8

@@ -1,0 +1,46 @@
+exit=1
+RuntimeError: prefill did not reach 8192 live streams within 512 steps
+(MainProcess pid=1547446) INFO 11-30 06:00:28 [multiproc_executor.py:474] [shutdown] Executor: waiting for worker exit count=8
+(Worker_TP0_EP0 pid=1548044) INFO 11-30 06:00:28 [multiproc_executor.py:838] Parent process exited, terminating worker queues
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+!!!!!!! Segfault encountered !!!!!!!
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1525, in proxyProgressAsync
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1584, in proxyServiceInitOp
+  File "/dvs/p4/build/sw/gpgpu/nccl/gitfusion/stable/src/proxy.cc", line 1739, in ncclProxyService(void*)
+  File "../../../../../libstdc++-v3/src/c++11/thread.cc", line 105, in execute_native_thread_routine
+  File "<unknown>", line 0, in start_thread
+  File "<unknown>", line 0, in __clone
+  File "<unknown>", line 0, in 0xffffffffffffffff
+
+(MainProcess pid=1547446) WARNING 11-30 06:00:33 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+(MainProcess pid=1547446) WARNING 11-30 06:00:37 [multiproc_executor.py:496] [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8
+/opt/conda310/lib/python3.10/multiprocessing/resource_tracker.py:224: UserWarning: resource_tracker: There appear to be 4 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+/opt/conda310/lib/python3.10/multiprocessing/resource_tracker.py:224: UserWarning: resource_tracker: There appear to be 1 leaked shared_memory objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
