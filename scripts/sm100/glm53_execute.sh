@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --slot-totals ]]; then
+  [[ $# == 3 ]] || { echo "expected --slot-totals previous-split-results" >&2; exit 2; }
+  export GLM_SLOT_TOTALS=1
+  set -- "$1" --singleton-counts "$3"
+fi
 if [[ ${2:-} == --singleton-counts ]]; then
   [[ $# == 3 ]] || { echo "expected --singleton-counts previous-split-results" >&2; exit 2; }
   export GLM_SINGLETON_COUNTS=1
@@ -48,7 +53,7 @@ if [[ $# == 3 && ( $2 == --resume || $2 == --eco-only ) ]]; then
 elif [[ $# == 1 ]]; then
   unset GLM_RESUME_FROM
 else
-  echo "usage: glm53_execute.sh NEW_JOB [--compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
+  echo "usage: glm53_execute.sh NEW_JOB [--compact-b128 | --split-index BS128_RESULTS | --singleton-counts SPLIT_RESULTS | --slot-totals SPLIT_RESULTS | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
 fi
 results="$job/results"
 dest="$job/receipt/$(basename "$job")"

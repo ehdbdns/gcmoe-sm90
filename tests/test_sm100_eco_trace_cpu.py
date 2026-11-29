@@ -9,7 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/sm100"))
 from eco_trace import absolute, export, metrics
-from glm53_split_index import sample_times, verify_pulls
+from glm53_split_index import sample_times, verify_pulls, verify_slot_totals
 
 
 class TestTrace(unittest.TestCase):
@@ -30,6 +30,27 @@ class TestTrace(unittest.TestCase):
             for row in sample_times(root, 8):
                 self.assertEqual(row["fixed_counts_seen_to_its_pull_us"], 0.010)
                 self.assertEqual(row["dispatch_to_first_fixed_pull_us"], 0.070)
+
+    def test_slot_totals_and_first_routed_ticket(self):
+        # Expert 0 has a passive duplicate, expert 2 has two active owners,
+        # and expert 1 gets zero routes but still has a completed publication.
+        placement = np.array([[0, 2, 0], [1, 2, 2]])
+        routes = np.array([0, 0])
+        ranks = [dict(rank=0, slot_counts=[2, 0, 0], block_m=64),
+                 dict(rank=1, slot_counts=[0, 0, 0], block_m=64)]
+        encoded = np.array([[10, 0, 17, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+                            [11, 0, 17, 0, 0, 0, 0, 0, 1, 0, 0, 0]], np.uint32)
+        events = absolute(encoded, 1, float, {})
+        for phase, clusters in (("routed L1", 16), ("routed L2 incl. push", 24)):
+            for n in range(clusters):
+                for cta in (4, 5):
+                    events.append(dict(ph="X", pid=0, name=phase, args=dict(
+                        slot=0, m_block=0, n_cluster=n, cta=cta, valid_m=2)))
+        expected = {"singleton_slots": 2, "two_cta_tiles": 40}
+        self.assertEqual(verify_slot_totals(events, placement, routes, ranks), expected)
+        for broken in (events[1:], events + [events[0]], events[:-1], events + [events[2]]):
+            with self.assertRaises(ValueError):
+                verify_slot_totals(broken, placement, routes, ranks)
 
     def test_absolute(self):
         # The leader issues one cluster MMA, and two CTAs complete the two N tiles.

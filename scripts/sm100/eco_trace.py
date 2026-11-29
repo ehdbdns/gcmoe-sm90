@@ -64,11 +64,42 @@ def calibration(path, ticks, epoch):
     return timestamp, max(e["dur"] for e in marks) / 2
 
 
+def first_fixed_pull(events):
+    """Pair the first singleton pull with the ready observation from its own warp."""
+    def tick(e):
+        return (int(e[1]) << 32) | int(e[0])
+
+    markers = events[events[:, 2] == 16]
+    if not len(markers):
+        return None
+    acquired = {tuple(map(int, e[3:7])): tick(e) for e in markers}
+    if len(acquired) != len(markers):
+        raise ValueError("duplicate singleton count acquisition")
+    pairs = []
+    for e in events[events[:, 2] == 10]:
+        key = tuple(map(int, e[3:7]))
+        if key in acquired:
+            seen = acquired.pop(key)
+            issued = tick(e)
+            if issued < seen:
+                raise ValueError("singleton pull precedes its warp's ready observation")
+            pairs.append((issued, seen))
+    if acquired:
+        raise ValueError("unpaired singleton count acquisition")
+    return min(pairs)
+
+
 def absolute(rows, rank, stamp, common, split_index=False):
     starts, finishes, pushes, events = {}, {}, {}, []
     for row in rows.view(np.uint32):
         lo, hi, kind, cta, warp, seq, slot, m, n, valid, sm, source_index = map(int, row)
         now = (hi << 32) | lo
+        if kind == 17:
+            # This is an acknowledgement on the final sender's device clock.
+            events.append(dict(ph="i", s="t", pid=rank, tid="singleton publication",
+                               name="last singleton contribution acknowledged", ts=stamp(now),
+                               args={**common, "dest_rank": n, "dest_slot": slot, "total": valid}))
+            continue
         if kind == 16:
             events.append(dict(ph="i", s="t", pid=rank, tid=f"dispatch CTA {cta} warp {warp}",
                                name="singleton counts acquired", ts=stamp(now),
@@ -184,11 +215,15 @@ def export(folder, prefix):
                 if not (eco and clocks[0] <= staged <= replica_begin <= replica_end <= finish
                         and clocks[16] <= replica_begin):
                     raise ValueError("split source index timestamps do not match the measured call")
-                span("source index", "route count + singleton index push", clocks[0], staged)
+                span("source index", "local singleton indices staged", clocks[0], staged)
                 span("source index", "replica index push", replica_begin, replica_end)
             if "events" in sample:
                 if len(sample["events"]) != clocks[20]:
                     raise ValueError("absolute trace record count mismatch")
+                fixed = first_fixed_pull(sample["events"].view(np.uint32))
+                if fixed is not None:
+                    issued, seen = fixed
+                    span("singleton receiver", "counts acquired to first singleton pull", seen, issued)
                 detail.extend(absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample))
             ranks.append(dict(**common, slot_counts=counts.tolist(), block_m=bm, active=int((counts > 0).sum()),
                               moe_ns=finish-graph, routed_ns=clocks[7]-clocks[4] if common["tokens"] else 0,

@@ -8,6 +8,7 @@ import shutil
 
 import numpy as np
 
+from eco_trace import first_fixed_pull
 from glm53_launch_compare import phase_summary
 from glm53_matrix import LAYERS, reduce
 from glm53_resume import check_separate, file_hash
@@ -70,6 +71,51 @@ def verify_pulls(events, placement, routes):
     return len(pulls)
 
 
+def verify_slot_totals(events, placement, routes, ranks):
+    """Check the last sender's sum for every fixed slot and every compute ticket."""
+    owners = {expert: set(np.where(placement == expert)[0]) for expert in np.unique(placement)}
+    route_counts = dict(zip(*np.unique(routes, return_counts=True)))
+    expected = {}
+    for rank, slots in enumerate(placement):
+        seen = set()
+        for slot, expert in enumerate(slots):
+            if len(owners[expert]) == 1 and expert not in seen:
+                expected[rank, slot] = int(route_counts.get(expert, 0))
+            seen.add(expert)
+    published = {}
+    tiles = {}
+    phase_tiles = {"routed L1": 16, "routed L2 incl. push": 24}  # GLM: 4096/256 and 6144/256
+    for event in events:
+        args = event.get("args", {})
+        phase = event["name"]
+        if phase == "last singleton contribution acknowledged":
+            key = args["dest_rank"], args["dest_slot"]
+            if key in published:
+                raise ValueError(f"duplicate last sender for slot {key}")
+            published[key] = args["total"]
+        elif phase in phase_tiles and event["ph"] == "X":
+            key = (event["pid"], args["slot"], args["m_block"], phase, args["n_cluster"])
+            tiles.setdefault(key, []).append((args["cta"], args["valid_m"]))
+    if published != expected:
+        raise ValueError("singleton publications differ from logical route counts")
+    checked = 0
+    for row in ranks:
+        for slot, count in enumerate(row["slot_counts"]):
+            for first in range(0, count, row["block_m"]):
+                valid = min(row["block_m"], count - first)
+                for phase, ntiles in phase_tiles.items():
+                    for n in range(ntiles):
+                        key = row["rank"], slot, first // row["block_m"], phase, n
+                        pair = sorted(tiles.pop(key, []))
+                        if (len(pair) != 2 or pair[0][0] % 2 or pair[1][0] != pair[0][0] + 1
+                                or pair[0][1] != valid or pair[1][1] != valid):
+                            raise ValueError(f"missing or invalid two-CTA tile {key}")
+                        checked += 1
+    if tiles:
+        raise ValueError("unexpected routed tiles outside the recorded slot counts")
+    return {"singleton_slots": len(expected), "two_cta_tiles": checked}
+
+
 def sample_times(folder, layer):
     rows = []
     for rank in range(8):
@@ -92,17 +138,9 @@ def sample_times(folder, layer):
                 row.update(dispatch_to_singletons_sent_us=(staged-int(c[0]))/1000,
                            graph_to_replica_push_begin_us=(begin-graph)/1000,
                            graph_to_replica_push_end_us=(end-graph)/1000)
-            # Pair the receiving warp's count acquisition with its own first fixed-token TMA.
-            acquired = {tuple(map(int, e[3:7])): (int(e[1]) << 32) | int(e[0])
-                        for e in events[events[:, 2] == 16]}
-            if len(acquired) != np.count_nonzero(events[:, 2] == 16):
-                raise ValueError(f"duplicate singleton count acquisition in {path.name}")
-            if acquired:
-                first_pulls = [(int(e[1]) << 32 | int(e[0]), acquired[tuple(map(int, e[3:7]))])
-                               for e in events[events[:, 2] == 10] if tuple(map(int, e[3:7])) in acquired]
-                if len(first_pulls) != len(acquired) or any(p < a for p, a in first_pulls):
-                    raise ValueError(f"unpaired singleton count acquisition in {path.name}")
-                issued, seen = min(first_pulls)
+            fixed = first_fixed_pull(events)
+            if fixed is not None:
+                issued, seen = fixed
                 row.update(dispatch_to_fixed_counts_seen_us=(seen-int(c[0]))/1000,
                            fixed_counts_seen_to_its_pull_us=(issued-seen)/1000,
                            dispatch_to_first_fixed_pull_us=(issued-int(c[0]))/1000)
@@ -190,6 +228,10 @@ def report(root, source):
                         if any(len(owners[e]) == 1 and e in active for e in slots)}
             actual = {row["rank"] for row in comparison["sampled_rank_timings"][layer]["after"]
                       if "fixed_counts_seen_to_its_pull_us" in row}
+            if os.getenv("GLM_SLOT_TOTALS") == "1":
+                ranks = load(Path(str(stem) + ".ranks.json"))
+                coverage = verify_slot_totals(absolute, physical, routes, ranks)
+                comparison.setdefault("sampled_slot_and_tile_coverage", {})[layer] = coverage
             if actual != expected:
                 raise ValueError(f"missing or spurious first singleton pulls on layer {layer}: {actual} vs {expected}")
     comparison["sampled_source_indices_verified"] = verified
