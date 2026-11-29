@@ -268,6 +268,12 @@ class SM90GCMoERoleKernel:
         if self.fine_auction and (self.eco_costfn or self.eco_blocks_only
                                   or self.eco_tokens_only or self.max_m not in (8, 16, 32, 64)):
             raise ValueError("fine auction requires the linear token + block + active price and a supported routed M")
+        self.peak_move = role == 5 and getattr(config, "eco_peak_move", False) and not self.eco_no_auction and not self.eco_null_plan
+        self.ready_clocks = layout.ready_clocks
+        if self.peak_move and (self.ranks != 8 or self.physical // 8 * self.eco_max_copies > 512
+                               or self.fine_auction or self.eco_costfn or self.eco_blocks_only or self.eco_tokens_only
+                               or not (0 <= self.eco_wb and 0 <= self.eco_wa and self.max_m + self.eco_wb + self.eco_wa < 1 << 20)):
+            raise ValueError('peak move requires EP8, whole blocks, a linear price and at most 512 source/copy pairs')
         self.eco_valid_cost = config.eco_cost_mode == 2
         if self.eco_valid_cost:
             geometry = (self.max_m, self.hidden, self.intermediate, schedule.threads[1])
@@ -1037,6 +1043,78 @@ class SM90GCMoERoleKernel:
         return committed
 
     @cute.jit
+    def _ready_row(self, base: Uint64, epoch: Uint32):
+        return self._field(base, 'ready_clocks', Uint64) + (epoch % Uint32(1000 * self.n_layers)) * Uint32(6)
+
+    @cute.jit
+    def _eco_peak_move(self, base: Uint64, slab: cute.Pointer, epoch: Uint32):
+        """Try one legal full block or canonical tail from the uniquely heaviest rank."""
+        tid = Uint32(cute.arch.thread_idx()[0])
+        width = self.physical // self.ranks
+        high, second, donor, total = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+        for r in cutlass.range_constexpr(self.ranks):
+            load = self._eco_s(slab, self.eco_T_off, Uint32(r))
+            total += load
+            if load > high:
+                second, high, donor = high, load, Uint32(r)
+            else:
+                second = max(second, load)
+        key = Uint32(0)
+        local = tid // Uint32(self.eco_max_copies)
+        copy_idx = tid % Uint32(self.eco_max_copies)
+        src = donor * Uint32(width) + local
+        if high > second and local < Uint32(width):
+            qa = self._eco_s(slab, self.eco_quota_off, src)
+            if qa > Uint32(0) and self._eco_s(slab, self.eco_act_off, src) != Uint32(0):
+                e = self._eco_s(slab, self.eco_phy_off, src)
+                # Directly read this active copy's descriptor, including sentinel/passive bits.
+                dst = self._eco_copy(base, e, copy_idx)
+                if dst < Uint32(self.physical) and dst // Uint32(width) != donor:
+                    qb = self._eco_s(slab, self.eco_quota_off, dst)
+                    before = self._eco_s(slab, self.eco_T_off, dst // Uint32(width))
+                    for part in cutlass.range_constexpr(2):
+                        amount = qa % Uint32(self.max_m) if part else Uint32(self.max_m)
+                        if amount > Uint32(0) and amount <= qa:
+                            shed, inc, fits = self._eco_transfer_cost(qa, qb, amount)
+                            after = before + inc
+                            peak = max(second, max(high - shed, after))
+                            if fits and peak < high and (Int32(after) - Int32(self.eco_slack)) * Int32(self.ranks) <= Int32(total):
+                                # Prefer an already active destination, then stable slot/copy/unit order.
+                                tie = Uint32(2047) - (tid * Uint32(2) + Uint32(part))
+                                key = max(key, ((high - peak) << Uint32(12)) |
+                                          (Uint32(qb > Uint32(0)) << Uint32(11)) | tie)
+        best_warp = cute.arch.warp_redux_sync(key, 'max')
+        if tid % Uint32(32) == Uint32(0):
+            self._eco_set(slab, self.eco_grp_off, tid // Uint32(32), best_warp)
+        cute.arch.sync_threads()
+        if tid < Uint32(32):
+            selected = Uint32(0)
+            if tid < Uint32(self.threads // 32):
+                selected = self._eco_s(slab, self.eco_grp_off, tid)
+            selected = cute.arch.warp_redux_sync(selected, 'max')
+            if tid == Uint32(0):
+                if cutlass.const_expr(self.ready_clocks):
+                    ready_record = self._ready_row(base, epoch)
+                    ready_record[3] = Uint64(selected >> Uint32(12))
+                    ready_record[5] = Uint64(high)
+                if selected != Uint32(0):
+                    choice = Uint32(2047) - (selected & Uint32(2047))
+                    pair, part = choice // Uint32(2), choice % Uint32(2)
+                    a = donor * Uint32(width) + pair // Uint32(self.eco_max_copies)
+                    e = self._eco_s(slab, self.eco_phy_off, a)
+                    b = self._eco_slot_of(base, e, pair % Uint32(self.eco_max_copies))
+                    qa, qb = self._eco_s(slab, self.eco_quota_off, a), self._eco_s(slab, self.eco_quota_off, b)
+                    amount = qa % Uint32(self.max_m) if part else Uint32(self.max_m)
+                    shed, inc, _ = self._eco_transfer_cost(qa, qb, amount)
+                    self._eco_move(slab, a, b, part)
+                    self._eco_set(slab, self.eco_quota_off, a, qa - amount)
+                    self._eco_set(slab, self.eco_quota_off, b, qb + amount)
+                    recv = b // Uint32(width)
+                    self._eco_set(slab, self.eco_T_off, donor, high - shed)
+                    self._eco_set(slab, self.eco_T_off, recv, self._eco_s(slab, self.eco_T_off, recv) + inc)
+        cute.arch.sync_threads()
+
+    @cute.jit
     def _eco_do_auction_round(self, base: Uint64, slab: cute.Pointer, fine_round: Uint32):
         """One auction round; returns the number of accepted moves (L182-265).
 
@@ -1321,6 +1399,10 @@ class SM90GCMoERoleKernel:
         # [T17-PERLAYER] read/write THIS layer's row of the warm-plan state.
         # Must come AFTER `epoch` is read: the row is (epoch - 1) % n_layers.
         state = self._eco_state_ptr(base, epoch)
+        plan_start = Uint64(0)
+        if cutlass.const_expr(self.ready_clocks):
+            if tid == 0:
+                plan_start = read_globaltimer()
 
         # ---- 1. wait until every rank published its eco_counts row ---------
         # slot 3 = plan entry (before the wait), slot 4 = counts seen.
@@ -1558,6 +1640,11 @@ class SM90GCMoERoleKernel:
             self._eco_trace(base, 19)  # [ECO-MEAS] auction rounds done
             self._eco_tl_write(base, epoch, 6, read_globaltimer())     # auction_done
 
+        if cutlass.const_expr(self.peak_move):
+            # Reuse the final price reduction that traced runs already perform.
+            self._eco_rank_time(slab, self.eco_quota_off, self.eco_T_off)
+            if warm:
+                self._eco_peak_move(base, slab, epoch)
         # ---- 8. publish quota / quota_start and the next warm state -------
         # quota_start is the offset of this copy's slice inside the expert's
         # canonical order: the sum of the quotas of the active copies that
@@ -1574,7 +1661,8 @@ class SM90GCMoERoleKernel:
         # and the layer never completes (observed: stuck at Iteration 0 with
         # the GPUs at 100% for 15 min). All the plan's work must finish first.
         if cutlass.const_expr(self.eco_trace):
-            self._eco_rank_time(slab, self.eco_quota_off, self.eco_T_off)
+            if not cutlass.const_expr(self.peak_move):
+                self._eco_rank_time(slab, self.eco_quota_off, self.eco_T_off)
             if tid == Uint32(0):
                 if cutlass.const_expr(self.long_cost):
                     long_row = self._long_row(base, epoch)
@@ -1591,6 +1679,9 @@ class SM90GCMoERoleKernel:
             self._fine(base, epoch, 21, rank, Uint32(0), Uint32(0), Uint32(0))
             self._eco_trace(base, 5)   # [ECO-MEAS] quota + warm state published
             self._eco_tl_write(base, epoch, 7, read_globaltimer())     # plan_end
+            if cutlass.const_expr(self.ready_clocks):
+                ready_record = self._ready_row(base, epoch)
+                ready_record[4] = read_globaltimer() - plan_start
             st_release_u32(ready + Uint32(1), epoch + Uint32(1), False)
 
 
@@ -5162,6 +5253,10 @@ class SM90GCMoERoleKernel:
             if block == 0 and tid < self.ranks:
                 # Push completion to each peer; consumers acquire local flags.
                 st_release_u32(self._field(Uint64(table[tid]), 'compute_ready', Uint32) + rank, epoch, True)
+                if cutlass.const_expr(self.ready_clocks):
+                    if tid == 0:
+                        ready_record = self._ready_row(base, epoch)
+                        ready_record[0] = read_globaltimer()
             for expert in cutlass.range(block * 128 + tid, self.local, self.grid * 128):
                 flag_out = cell(base, Uint64(self.off_active_ready) + Uint64(expert) * 4, Uint32)
                 flag_out[0] = epoch
@@ -5236,9 +5331,17 @@ class SM90GCMoERoleKernel:
             sync_loader()
         else:
             math_tid = tid - 128
+            if cutlass.const_expr(self.ready_clocks):
+                if block == 0 and math_tid == 0:
+                    ready_record = self._ready_row(base, epoch)
+                    ready_record[1] = read_globaltimer()
             if math_tid < self.ranks:
                 wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
             sync_math()
+            if cutlass.const_expr(self.ready_clocks):
+                if block == 0 and math_tid == 0:
+                    ready_record = self._ready_row(base, epoch)
+                    ready_record[2] = read_globaltimer()
             for index in cutlass.range(block * 256 + math_tid, tokens * (self.hidden // 8), self.grid * 256):
                 token, col = index // (self.hidden // 8), (index % (self.hidden // 8)) * 8
                 total = cute.make_rmem_tensor((8,), Float32)

@@ -5,7 +5,14 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+repo = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(repo / "scripts"))
+if os.environ.get("SM90_LIVE_GRID") == "1":
+    # Spawned vLLM workers import this entry point in a fresh interpreter.
+    sys.path[:0] = [str(repo / "patches"), str(repo / "integration")]
+    import vllm_warmup_compat
+    vllm_warmup_compat.install()
+    import deepep_compare  # noqa: F401  registers the GC backend
 
 
 def short_prompts(records, count, width=32):

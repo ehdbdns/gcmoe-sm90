@@ -54,6 +54,7 @@ class SM90GCBufferLayout:
     fine_records: int = field(init=False)
     fixed_route_order: bool = field(init=False)
     long_cost: bool = field(init=False)
+    ready_clocks: bool = field(init=False)
     eplb_window: int = field(init=False)
     matrix: bool = field(init=False)
     auction_granularity_audit: bool = field(init=False)
@@ -97,6 +98,7 @@ class SM90GCBufferLayout:
         object.__setattr__(self, 'eplb_window', window)
         object.__setattr__(self, 'fixed_route_order', (matrix or self.eco) and bool(os.environ.get('GC_MOE_FIXED_DIR')))
         object.__setattr__(self, 'long_cost', os.environ.get('GC_MOE_LONG_COST') == '1')
+        object.__setattr__(self, 'ready_clocks', self.long_cost and os.getenv('GC_MOE_SM90_READY_CLOCKS') == '1')
         inbox = self.eco and os.getenv('GC_MOE_SM90_SOURCE_INBOX') == '1'
         object.__setattr__(self, 'source_inbox', inbox)
         object.__setattr__(self, 'single_push', inbox or (self.eco and os.getenv('GC_MOE_SM90_SINGLE_PUSH') == '1'))
@@ -348,6 +350,9 @@ class SM90GCBufferLayout:
         if self.long_cost:
             # One row for every layer in 1000 decode steps; reset outside the timed window.
             reserve('long_clocks', (1000 * layers, 6), 'int64', 8)
+            if self.ready_clocks:
+                # CTA0 ready publish, wait start/end, extra move gain, plan span, pre-move peak.
+                reserve('ready_clocks', (1000 * layers, 6), 'int64', 8)
         if self.step_profile:
             # Match pull_tl's epoch ring. Every local slot is written once,
             # including empty slots, by its dispatch CTA.

@@ -1,11 +1,29 @@
 #!/usr/bin/env bash
 # One shared H20 EP8 group, fifteen independently generated arms. Reuse completed rows.
 set -eo pipefail
-[[ $# == 1 ]] || { echo 'usage: bash scripts/sm90/run_live_grid.sh JOB'; exit 2; }
+sizes=(32 64 128 256 512)
+arms=(vanilla rr eco)
+peak_study=0
+if [[ $# == 3 && $2 == --peak-study && $3 =~ ^(128|256)$ ]]; then
+  sizes=("$3")
+  arms=(rr eco eco_peak)
+  peak_study=1
+elif [[ $# != 1 ]]; then
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256]' >&2; exit 2
+fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
 exec 8>"$job/live-grid.lock"
 flock -n 8 || { echo 'another launcher is using this job'; exit 2; }
+stamp="live15"
+if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
+if [[ -f $job/mode ]]; then
+  [[ $(cat "$job/mode") == "$stamp" ]] || { echo "job belongs to another experiment" >&2; exit 2; }
+elif (( peak_study )) && [[ -e $job/measurement.sha ]]; then
+  echo 'peak study needs its own job directory' >&2; exit 2
+else
+  echo "$stamp" > "$job/mode"
+fi
 sha=$(git rev-parse HEAD)
 if [[ -f $job/measurement.sha ]]; then
   [[ $(cat "$job/measurement.sha") == "$sha" ]] || exit 2
@@ -62,13 +80,17 @@ acquire() {
   done
 }
 bash scripts/warm_page_cache.sh "$MODEL" > "$job/weights.log" 2>&1
-for size in 32 64 128 256 512; do
+for size in "${sizes[@]}"; do
   export GC_MOE_SOURCE_BATCH=$size GC_MOE_MATRIX_BS=$((8*size))
   export MAX_BATCHED=2048
   if (( GC_MOE_MATRIX_BS > MAX_BATCHED )); then export MAX_BATCHED=$GC_MOE_MATRIX_BS; fi
   export GC_MOE_CAPACITY=$MAX_BATCHED GC_MOE_BOUND=$MAX_BATCHED
-  for arm in vanilla rr eco; do
-    dst="$job/bs$size/$arm"
+  for variant in "${arms[@]}"; do
+    arm=$variant
+    if [[ $variant == eco_peak ]]; then arm=eco; fi
+    export GC_MOE_SM90_PEAK_MOVE=0 GC_MOE_SM90_READY_CLOCKS=$peak_study
+    if [[ $variant == eco_peak ]]; then export GC_MOE_SM90_PEAK_MOVE=1; fi
+    dst="$job/bs$size/$variant"
     mkdir -p "$dst"
     if [[ -s $dst/row.json ]]; then continue; fi
     if [[ ! -s $dst/run.json ]]; then
@@ -98,10 +120,15 @@ for size in 32 64 128 256 512; do
     fi
     if "$py" "$report" arm "$dst/finished"; then
       ln -sfn finished/row.json "$dst/row.json"
-      "$py" "$report" merge "$job"
+      if (( ! peak_study )); then "$py" "$report" merge "$job"; fi
     else
       echo "offline report needs attention: $dst/finished"
     fi
   done
 done
-"$py" "$report" complete "$job"
+if (( peak_study )); then
+  for variant in "${arms[@]}"; do test -s "$job/bs${sizes[0]}/$variant/row.json" || exit 1; done
+  CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --study "${sizes[0]}"
+else
+  "$py" "$report" complete "$job"
+fi

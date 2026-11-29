@@ -28,6 +28,8 @@ def register_live_rpc(worker, get_buffer):
             raise ValueError(f"unaligned decode epoch {first}")
         buf.live_first = first
         if phase == "measure":
+            if buf.layout.ready_clocks:
+                buf.ready_clocks.zero_()
             buf.long_clocks.zero_()
             buf.long_clocks[:, :2].fill_(-1)
         buf.live_stop = count_graph_replays(buf, 8 * int(os.environ["GC_MOE_SOURCE_BATCH"]))
@@ -59,6 +61,10 @@ def register_live_rpc(worker, get_buffer):
         if not torch.equal(clocks[:, 4], epochs):
             raise ValueError("stale clock records")
         data = dict(counts=counts.cpu().numpy(), clocks=clocks.cpu().numpy())
+        if buf.layout.ready_clocks:
+            data["ready"] = buf.ready_clocks.index_select(0, idx).cpu().numpy()
+            if offset == 0 and buf.rank_idx == 0:
+                np.save(Path(directory) / "installed-slots.npy", buf.slot_logical.cpu().numpy(), allow_pickle=False)
         if buf.eco:
             data["auction"] = buf.auction_counts.index_select(0, idx).cpu().numpy()
             if torch.count_nonzero(buf.auction_small.index_select(0, idx)).item():
@@ -68,13 +74,13 @@ def register_live_rpc(worker, get_buffer):
 
     def setup(self):
         from gc_moe.jit_kernels.impls.sm90_fp8_fp4_gc_moe import (
-            prepared_matrix_price, prepared_routed_m, prepared_split_geometry, prepared_tail_l1_priority)
+            prepared_matrix_price, prepared_peak_move, prepared_routed_m, prepared_split_geometry, prepared_tail_l1_priority)
         buf = get_buffer()
         size = int(os.environ["GC_MOE_SOURCE_BATCH"])
         out = dict(rank=int(buf.rank_idx), slots=buf.physical // 8, m=prepared_routed_m(buf.layout, size),
-                   geometry=prepared_split_geometry(buf.layout, size))
+                   geometry=prepared_split_geometry(buf.layout, size), ready_clocks=buf.layout.ready_clocks)
         if buf.eco:
-            out.update(price=prepared_matrix_price(buf.layout, size),
+            out.update(price=prepared_matrix_price(buf.layout, size), peak_move=prepared_peak_move(buf.layout, size),
                        tail_l1=prepared_tail_l1_priority(buf.layout, size))
         return out
 
