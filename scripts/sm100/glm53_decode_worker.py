@@ -259,6 +259,11 @@ def install():
         torch.cuda.synchronize()
         stock_seconds = time.monotonic() - start
         STATE = Decode(model)
+        if os.getenv("GLM_COMPACT_B128") == "1":
+            # Drop free packing slabs before vLLM allocates the contiguous KV store.
+            torch.cuda.empty_cache()
+            free, total = torch.cuda.mem_get_info()
+            print(f"[GLM HBM] after GC packing rank={STATE.rank} free={free} total={total}", flush=True)
         STATE.stock_load_seconds = stock_seconds
         STATE.stock_expert_ids = sorted(observed)
         print(f"[GLM load] rank={STATE.rank} vLLM read {len(observed)}/256 routed expert IDs, "
@@ -317,6 +322,29 @@ class GlmWorker:
             "stock_uva_bytes": stock_uva,
             "eco_unit": eco_unit_config(8, s.bm, (s.slots - 32) * 8) if ARM == "eco" else None,
         }
+
+    def glm_kv_capacity(self):
+        # Read scheduler-sized blocks (not the attention backend's kernel sub-blocks).
+        # Prefix sharing is off and these GLM groups retain full token histories.
+        from glm53_matrix import required_kv_blocks
+
+        runner = self.model_runner
+        states = runner.req_states
+        slots = list(states.req_id_to_index.values())
+        if len(slots) != BS or states.num_speculative_steps:
+            raise ValueError("KV sizing requires the complete greedy BS128 cohort")
+        lengths = states.total_len.gpu.cpu()[slots].tolist()
+        groups = runner.kv_cache_config.kv_cache_groups
+        sizes = [g.kv_cache_spec.block_size for g in groups]
+        scales = [p for name, p in runner.model.named_parameters()
+                  if name.rsplit(".", 1)[-1] in ("w13_weight_scale", "w2_weight_scale")
+                  and getattr(p, "_vllm_is_uva_offloaded", False)]
+        return dict(rank=STATE.rank, kv_budget_bytes=int(runner.vllm_config.cache_config.kv_cache_memory_bytes),
+                    kv_dtype=str(runner.vllm_config.cache_config.cache_dtype),
+                    group_block_sizes=sizes, available_blocks=int(runner.kv_cache_config.num_blocks),
+                    required_blocks=required_kv_blocks(lengths, sizes, 2 * STEPS),
+                    longest_at_start=max(lengths), free_bytes=torch.cuda.mem_get_info()[0],
+                    stock_uva_scale_bytes=sum(p.numel()*p.element_size() for p in scales))
 
     def glm_begin(self, phase):
         from stream_checkpoint import checkpoint, named_caches, runner_boundary
@@ -398,14 +426,13 @@ class GlmWorker:
         ids, gates = s.ids[:-1].cpu(), s.gates[:-1].cpu()
         if ARM == "vanilla":
             torch.save((ids, gates), ROOT / f"{phase}-reference-{s.rank}.pt")
-        differs = (
-            (0, 0)
-            if ARM == "vanilla"
-            else (
-                int((s.ids[:-1] != s.ref_i[:-1]).sum().item()),
-                int((s.gates[:-1] != s.ref_w[:-1]).sum().item()),
-            )
-        )
+        differs = (0, 0)
+        if ARM != "vanilla":
+            # The live banks have already been copied to host. Check reference
+            # blocks outside timing without materializing a full int64 CUDA reduction.
+            differs = tuple(sum(torch.count_nonzero(live[i:i+32] != ref[i:i+32].cpu()).item()
+                                for i in range(0, STEPS, 32))
+                            for live, ref in ((ids, s.ref_i[:-1]), (gates, s.ref_w[:-1])))
         actual = s.recv[:-1].cpu().numpy()
         if s.quota is not None and not torch.equal(s.recv[:-1], s.quota[:-1]):
             raise ValueError("ECO pull counts differ from plan quotas")

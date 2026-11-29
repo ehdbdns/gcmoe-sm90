@@ -313,6 +313,27 @@ WARM
     retry=0
     continue
   fi
+  if [[ ${GLM_COMPACT_B128:-0} == 1 ]]; then
+    if (( retry == 0 )) && grep -Eiq 'out of memory' "$log" &&
+       { grep -Eq 'out of memory.*Process [0-9]+ has [0-9.]+ [GM]iB memory in use' "$log" || ! idle_snapshot; }; then
+      if [[ $arm == vanilla ]]; then
+        # Preserve a partially published reference. A retry must start with
+        # empty KV directories and no route files from the interrupted process.
+        partial="$root/failed-native-reference-try$retry"
+        mkdir "$partial"
+        shopt -s nullglob
+        files=("$root"/kv-{stats,measure} "$root"/*-reference-*.pt)
+        if [[ -f $root/tokens.json ]]; then files+=("$root/tokens.json"); fi
+        mv -- "${files[@]}" "$partial/"
+        shopt -u nullglob
+        mkdir "$root"/kv-{stats,measure}
+      fi
+      [[ ! -d $root/$arm ]] || mv "$root/$arm" "$root/failed-$arm-extra$extra-try$retry"
+      retry=$((retry + 1))
+      continue
+    fi
+    exit "$code"
+  fi
   if [[ -n ${GLM_GRID_SOURCE:-} || ${GLM_ECO_ONLY:-0} == 1 || -z ${GLM_RESUME_FROM:-} ]] || ! grep -Eq 'torch\.(cuda\.)?OutOfMemoryError: CUDA out of memory|CUDA out of memory\. Tried to allocate' "$log"; then
     exit "$code"
   fi

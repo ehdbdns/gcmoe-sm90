@@ -18,9 +18,23 @@ if SOURCE not in (32, 64, 128):
 BS = 8 * SOURCE
 # Pinned upstream EP8 selector with GLM top-8, 256 logical experts or 264 RR slots.
 BLOCK_M = {32: 16, 64: 32, 128: 64}[SOURCE]
+COMPACT_B128 = os.getenv("GLM_COMPACT_B128") == "1"
+if COMPACT_B128 and (SOURCE != 128 or os.getenv("GLM_SLOT_BUDGETS") != "1"):
+    raise ValueError("compact KV requires the four-arm BS128 cohort")
+KV_GIB = 184 if COMPACT_B128 else 48 * (SOURCE // 32)
+STOCK_OFFLOAD = {"w13_weight", "w2_weight"} if SOURCE == 128 else set()
+if COMPACT_B128:
+    STOCK_OFFLOAD.update(("w13_weight_scale", "w2_weight_scale"))
 SLOT_PRICE = (249, 89)
 NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
+
+
+def required_kv_blocks(lengths, group_block_sizes, future_steps):
+    if not lengths or not group_block_sizes or min(lengths) <= 0 or min(group_block_sizes) <= 0:
+        raise ValueError("invalid KV lengths or group block sizes")
+    # One null block in the shared vLLM block pool. Round per request, per group.
+    return 1 + sum((n + future_steps + b - 1) // b for b in group_block_sizes for n in lengths)
 
 
 def placement_file(root, extra):
@@ -196,10 +210,10 @@ def arm_run(root, arm):
         max_num_seqs=BS,
         max_num_batched_tokens=2048,
         max_model_len=2464,
-        kv_cache_memory_bytes=(48 * (SOURCE // 32)) << 30,
+        kv_cache_memory_bytes=KV_GIB << 30,
         # Native vLLM MXFP4 weights serve prefill. Measured dispatch/GEMM uses the separate GC bank.
         cpu_offload_gb=64 if SOURCE == 128 else 0,
-        cpu_offload_params={"w13_weight", "w2_weight"} if SOURCE == 128 else set(),
+        cpu_offload_params=STOCK_OFFLOAD,
         seed=0,
         dtype="bfloat16",
         async_scheduling=False,
@@ -268,6 +282,14 @@ def arm_run(root, arm):
         if max(map(len, tokens.values())) >= 400:
             raise ValueError("prefill exceeds capacity")
     for phase in ("stats", "measure"):
+        if COMPACT_B128 and phase == "stats":
+            memory = rpc("glm_kv_capacity")
+            (folder / "memory.json").write_text(json.dumps(memory, indent=2) + "\n")
+            if any(r["kv_budget_bytes"] != KV_GIB << 30 for r in memory):
+                raise ValueError(f"worker did not install the common {KV_GIB} GiB KV budget")
+            if any(r["available_blocks"] < r["required_blocks"] for r in memory):
+                raise ValueError(f"KV pool cannot retain 1024 requests through the last decode step: {memory}")
+            result["memory"] = memory
         rpc("glm_begin", phase)
         t = time.monotonic()
         for i in range(1000):
@@ -370,7 +392,21 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         if os.getenv("GLM_GRID_SOURCE"):
             validate_refit_setup(arm, data["setup"], native["setup"])
             row.update(native_reused=arm == "vanilla" and SOURCE == 32,
-                       kv_gib_per_rank=48 * (SOURCE // 32), stock_offload_gib=64 if SOURCE == 128 else 0)
+                       kv_gib_per_rank=KV_GIB, stock_offload_gib=64 if SOURCE == 128 else 0)
+        if COMPACT_B128:
+            memory = data["memory"]
+            if len(memory) != 8 or [r["rank"] for r in memory] != list(range(8)):
+                raise ValueError("incomplete KV budget evidence")
+            fields = ("kv_budget_bytes", "kv_dtype", "available_blocks", "required_blocks", "group_block_sizes")
+            for rank, entry in enumerate(memory):
+                if (any(entry[k] != native["memory"][rank][k] for k in fields)
+                        or entry["kv_budget_bytes"] != KV_GIB << 30
+                        or entry["required_blocks"] > entry["available_blocks"]):
+                    raise ValueError("four arms must use the same sufficient KV pool")
+            if not paired:
+                raise ValueError(f"{arm}: strict output or routing parity failed")
+            row.update(min_spare_kv_blocks=min(r["available_blocks"]-r["required_blocks"] for r in memory),
+                       min_free_gib_after_prefill=min(r["free_bytes"] for r in memory)/2**30)
         if arm.startswith("eco"):
             score = clocks[:, :, :, 19]
             if os.getenv("GLM_GRID_SOURCE"):

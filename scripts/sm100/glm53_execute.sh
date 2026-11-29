@@ -4,7 +4,13 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --compact-b128 ]]; then
+  [[ $# == 2 ]] || exit 2
+  export GLM_COMPACT_B128=1 GLM_GRID_SOURCE=128 GLM_SLOT_BUDGETS=1 GLM_REFIT4=1
+  unset GLM_GRID_ROOT GLM_LAUNCH_REFERENCE GLM_PRICE_REFERENCE
+  set -- "$1"
+fi
 if [[ ${2:-} == --source-grid ]]; then
   [[ $# == 4 && $3 =~ ^(32|64|128)$ ]] || { echo 'expected --source-grid 32|64|128 native32-results' >&2; exit 2; }
   export GLM_GRID_SOURCE=$3 GLM_SLOT_BUDGETS=1 GLM_REFIT4=1 GLM_NATIVE32=$4
@@ -31,7 +37,7 @@ if [[ $# == 3 && ( $2 == --resume || $2 == --eco-only ) ]]; then
 elif [[ $# == 1 ]]; then
   unset GLM_RESUME_FROM
 else
-  echo "usage: glm53_execute.sh NEW_JOB [--resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
+  echo "usage: glm53_execute.sh NEW_JOB [--compact-b128 | --resume BASELINE_RESULTS | --eco-only COMPLETED_RR_RESULTS]" >&2; exit 2
 fi
 results="$job/results"
 dest="$job/receipt/$(basename "$job")"

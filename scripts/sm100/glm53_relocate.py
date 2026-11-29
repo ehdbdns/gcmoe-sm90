@@ -45,3 +45,4 @@ def relocate(weights, previous, following, group):
             moved = torch.empty(tensor.shape, dtype=tensor.dtype, device=device)
             dist.all_to_all_single(moved, payload, recv_lengths, send_lengths, group=group)
             tensor.index_copy_(0, dst, moved)
+            del payload, moved
