@@ -38,7 +38,7 @@ echo "[prepare] verified runtime $base"
 fbf6cbce2835c7002fcf62a0e9bcf57016323d25083f4f9d011ac30ccc1aac0c  model.safetensors.index.json
 DIGEST
 )
-echo "[prepare] KV snapshots retain their full logical size; zero slabs can use sparse extents"
+echo "[prepare] each arm keeps its own live vLLM KV through both windows"
 df -h "$root"
 echo "[prepare] unpacking pinned upstream GC source"
 echo "67105182741957269ed1f3a321a091ea78a5ee363ba7707eb814baac8048370d  scripts/sm100/bruce-af5a7a7.tar.gz" | sha256sum -c -
@@ -271,7 +271,7 @@ while (( pos < ${#arms[@]} )); do
     extra=$("$py" -c 'import sys; from glm53_matrix import SLOT_BUDGETS; print(SLOT_BUDGETS[sys.argv[1]])' "$arm")
     if [[ $arm != vanilla ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
   fi
-  echo "$(date -Is) $arm checkpoint readahead"
+  echo "$(date -Is) $arm model weight readahead"
   "$base" - "$GLM_MODEL" <<'WARM'
 import errno, json, os, sys
 from pathlib import Path
@@ -317,16 +317,14 @@ WARM
     if (( retry == 0 )) && grep -Eiq 'out of memory' "$log" &&
        { grep -Eq 'out of memory.*Process [0-9]+ has [0-9.]+ [GM]iB memory in use' "$log" || ! idle_snapshot; }; then
       if [[ $arm == vanilla ]]; then
-        # Preserve a partially published reference. A retry must start with
-        # empty KV directories and no route files from the interrupted process.
+        # The reference contains the route banks and native feedback.
         partial="$root/failed-native-reference-try$retry"
         mkdir "$partial"
         shopt -s nullglob
-        files=("$root"/kv-{stats,measure} "$root"/*-reference-*.pt)
+        files=("$root"/*-reference-*.pt)
         if [[ -f $root/tokens.json ]]; then files+=("$root/tokens.json"); fi
-        mv -- "${files[@]}" "$partial/"
+        if (( ${#files[@]} )); then mv -- "${files[@]}" "$partial/"; fi
         shopt -u nullglob
-        mkdir "$root"/kv-{stats,measure}
       fi
       [[ ! -d $root/$arm ]] || mv "$root/$arm" "$root/failed-$arm-extra$extra-try$retry"
       retry=$((retry + 1))

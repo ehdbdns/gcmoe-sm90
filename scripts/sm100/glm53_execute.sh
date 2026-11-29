@@ -43,9 +43,6 @@ results="$job/results"
 dest="$job/receipt/$(basename "$job")"
 test -r "$repo/SOURCE_REVISION"
 mkdir "$results"
-if [[ ${GLM_COMPACT_B128:-0} == 1 ]]; then
-  touch "$results/skip-live-kv-readback"
-fi
 if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
   echo "$GLM_GRID_SOURCE" > "$results/streams-per-rank"
 fi

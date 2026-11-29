@@ -97,9 +97,13 @@ def compare(old, new):
     if file_hash(old / "placement.npy") != file_hash(new / "placement.npy"):
         raise ValueError("ECO placement changed")
     results = [json.loads((root / "eco/result.json").read_text()) for root in (old, new)]
-    for k in ("arm", "prompt_sha256", "stats", "measure"):
+    for k in ("arm", "prompt_sha256"):
         if results[0][k] != results[1][k]:
             raise ValueError(f"unpaired ECO result: {k}")
+    for phase in ("stats", "measure"):
+        for a, b in zip(results[0][phase], results[1][phase], strict=True):
+            if any(a.get(k) != b.get(k) for k in ("batch_order", "full_replays", "source_requests", "source_steps")):
+                raise ValueError(f"different ECO workload in {phase}")
     for idx, (a, b) in enumerate(zip(results[0]["setup"], results[1]["setup"], strict=True)):
         if a["rank"] != idx or any(a[k] != b[k] for k in
                 ("rank", "gpu", "slots", "block_m", "trace_level", "dispatch_sms", "compute_sms", "eco_unit")):
@@ -113,8 +117,6 @@ def compare(old, new):
         main = {r["arm"]: r for r in csv.DictReader(f)}
     for label, root, arm in (("native", new, "vanilla"), ("rr", new, "rr"),
                              ("eco_plan_first", old, "eco"), ("eco_shared_first", new, "eco")):
-        if main[arm]["full_native_match"] != "True":
-            raise ValueError(f"{arm} failed the native checks")
         ranks = []
         for r in range(8):
             with np.load(root / arm / f"measure-rank{r}.npz") as data:

@@ -244,10 +244,8 @@ class Decode:
 
 
 def install():
-    from stream_checkpoint import install_cache_names
     from vllm.models.deepseek_v32.nvidia.model import DeepseekV32ForCausalLM
 
-    install_cache_names()
     original = DeepseekV32ForCausalLM.load_weights
 
     @wraps(original)
@@ -347,8 +345,6 @@ class GlmWorker:
                     stock_uva_scale_bytes=sum(p.numel()*p.element_size() for p in scales))
 
     def glm_begin(self, phase):
-        from stream_checkpoint import checkpoint, named_caches, runner_boundary
-
         s = STATE
         if ARM != "vanilla":
             if phase == "measure":
@@ -378,15 +374,8 @@ class GlmWorker:
             self.prefill_diff = int(
                 ((self.reference.native != self.reference.table) & mask).sum().item()
             )
-        self.boundary = checkpoint(
-            ROOT / f"kv-{phase}",
-            s.rank,
-            ARM == "vanilla",
-            named_caches(self.model_runner),
-            runner_boundary(self.model_runner, self.reference),
-            sparse_zeros=True,
-            verify_live_kv=not (ROOT / "skip-live-kv-readback").is_file(),
-        )
+        if s.rank == 0:
+            print(f"[GLM] {LABEL} {phase}: continuing with this engine's resident KV", flush=True)
         s.full_replays = 0
         s.tags.fill_(-1)
         s.pos.zero_()
@@ -461,7 +450,7 @@ class GlmWorker:
             ownership.update(source_requests=list(self.reference.source_members), source_steps=self.reference.source_steps)
         return {
             **ownership,
-            "boundary": self.boundary,
+            "boundary": {"kv_mode": "in_process"},
             "batch_order": self.reference.batch_hash.hexdigest(),
             "full_replays": s.full_replays,
             "raw_gate_id_diff": differs[0],

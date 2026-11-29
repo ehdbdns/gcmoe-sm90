@@ -17,10 +17,6 @@ def file_hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def json_hash(obj):
-    return hashlib.sha256(json.dumps(obj, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
-
-
 def check_separate(source, root):
     if source == root or source in root.parents or root in source.parents:
         raise ValueError("resume needs a separate private output directory")
@@ -71,7 +67,6 @@ def stage(source, root, grid=False):
         raise ValueError("incomplete full-batch reference trajectory")
     refs = ["prompts.json", "tokens.json", "model"]
     for phase in ("stats", "measure"):
-        refs.append(f"kv-{phase}")
         if len(primary[phase]) != 8:
             raise ValueError("incomplete original phase")
         for r, worker in enumerate(primary[phase]):
@@ -79,16 +74,6 @@ def stage(source, root, grid=False):
             if (source / name).stat().st_size <= 0 or worker["full_replays"] != 1000:
                 raise ValueError(f"incomplete reference for {name}")
             refs.append(name)
-            prefix = source / f"kv-{phase}/rank{r}"
-            manifest = json.loads(prefix.with_suffix(".json").read_text())
-            before = worker["boundary"]
-            if (manifest["rank"] != r or manifest["sha256"] != before["source_sha256"]
-                    or before["source_sha256"] != before["readback_sha256"]
-                    or json_hash(manifest["layout"]) != before["layout_sha256"]
-                    or json_hash(manifest["controls"]) != before["controls_sha256"]
-                    or sum(manifest["layout"]["sizes"]) != before["kv_bytes"]
-                    or prefix.with_suffix(".bin").stat().st_size != before["kv_bytes"]):
-                raise ValueError(f"incomplete or mismatched KV reference: {prefix}")
             with np.load(source / f"vanilla/{phase}-rank{r}.npz") as data:
                 expected = trajectory[:, :1000] if phase == "stats" else trajectory[:, 1000:]
                 np.testing.assert_array_equal(data["native"], expected)
@@ -101,7 +86,7 @@ def stage(source, root, grid=False):
         source_receipt="b3a4a7d" if grid else "a766f3a", vanilla_files_verified=verified,
         original_placement_sha256=None if grid else PLACEMENT_SHA,
         original_gpus_in_rank_order=[s["gpu"] for s in primary["setup"]]), indent=2) + "\n")
-    print(f"Verified {verified} vanilla files, 16 KV manifests and original feedback.")
+    print(f"Verified {verified} vanilla files and original feedback. New arms use their own resident KV.")
 
 
 def stage_eco_only(source, root):

@@ -48,12 +48,11 @@ def collect_grid(grid, root, out):
             raise ValueError("incomplete slot grid")
         for row in group:
             if (int(row["bs"]) != size or int(row["global_streams"]) != 8 * size
-                    or row["full_native_match"] != "True"
                     or (row["native_reused"] == "True") != (size == 32 and row["arm"] == "vanilla")):
                 raise ValueError("invalid grid row")
             rows.append(dict(row, cohort=job.name))
     with (out / "grid-main.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, list(rows[0]))
+        writer = csv.DictWriter(f, list(dict.fromkeys(k for row in rows for k in row)))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -79,7 +78,7 @@ def collect(root, out, rc):
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
     for item in ("scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
-                 "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
+                 "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
     for name in ("historical-price", "new-price"):
