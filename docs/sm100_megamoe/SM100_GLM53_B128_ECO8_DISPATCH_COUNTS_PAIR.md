@@ -68,3 +68,44 @@ bash "$job/repo/scripts/sm100/glm53_execute.sh" "$job" --dispatch-counts-pair "$
 3. 每臂在测量步 2 的第 8、20、32 层各给出 kernel 阶段 Perfetto、CTA absolute Perfetto 和八卡 token/M 块 JSON 的 GitHub 页面地址。按层按 rank 列出 dispatch 入口、首个单副本 pull、plan 结束、多副本索引补发区间、第一块 ready、首次 routed MMA。以首个单副本 pull 减 plan 完成的有符号差判断是否提前，并报提前的 rank 数及分母。某 rank 确无单副本 pull 时标注无样本。阶段图中 count exchange 的右端为首次任意 token pull。新版另标出本源发出计数行写指令和目的端即将发布固定槽总数的时间点。前者不代表远端已全部接收。
 4. GPU 释放后，CPU 仅核对六份采样里实际 pull 的源索引、目标专家和覆盖数。每臂每个采样层应覆盖 8,192 个 top‑k 项，结果见 `sampled-pulls.json`。若只有 CPU 汇总或上传失败，用已保存的结果补交。同一 job 下两臂各有 `result.json` 时保留已完成的测量。
 5. 自动回执在 `docs/sm100_megamoe/glm53_formal_results/formal.dispatchpair-*/`。人工回执写到 `docs/sm100_megamoe/REPLY_SM100_GLM53_B128_ECO8_DISPATCH_COUNTS_PAIR.md`，写明 revision、job 路径、两臂退出码、八卡释放状态和可点击的结果链接。保留私有采样和原始日志，仅清理本 job 的临时编译产物。
+
+## 用原归档补报最快版的峰值与均值差
+
+在任意时刻的独立 CPU 会话执行下面的命令，不需要等八卡空闲。使用历史分批索引版 `formal.split-QsWcz1zZ` 的八份测量时钟。把命令打印的完整 MoE 和 routed 两行结果写入本单人工回执，注明原始运行 ID。两臂 GPU 实验照常进行。
+
+~~~bash
+(
+set -eu
+previous=${GLM_PREVIOUS_SPLIT_RESULTS:-/data0/home/admin/workspace/glm53-work/formal.split-QsWcz1zZ/results}
+py=${GLM_RUNTIME_PYTHON:-/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/bin/python}
+CUDA_VISIBLE_DEVICES='' "$py" - "$previous" <<'PY'
+import sys
+from pathlib import Path
+import numpy as np
+
+root = Path(sys.argv[1]) / "eco8"
+durations = {"full_moe": [], "routed": []}
+for rank in range(8):
+    with np.load(root / f"measure-rank{rank}.npz", allow_pickle=False) as data:
+        c = data["clocks"].astype(np.int64, copy=False)
+    assert c.shape[:2] == (1000, 75) and c.shape[2] >= 16
+    start = np.minimum(np.minimum(c[..., 0], c[..., 1]), c[..., 15])
+    assert (start > 0).all() and (c[..., 4] >= start).all()
+    durations["full_moe"].append(c[..., 13] - start)
+    durations["routed"].append(c[..., 7] - c[..., 4])
+
+for name, ranks in durations.items():
+    ns = np.stack(ranks, axis=-1)
+    assert (ns > 0).all()
+    peak, mean = ns.max(axis=-1), ns.mean(axis=-1)
+    if name == "full_moe":
+        assert abs(peak.mean() / 1000 - 158.50768981333334) < 0.000001, "核对归档与时钟口径"
+    pct = 100 * (peak - mean) / mean
+    print(f"{name} calls={pct.size} mean_rank_us={mean.mean()/1000:.6f} "
+          f"slowest_rank_us={peak.mean()/1000:.6f} gap_us={(peak-mean).mean()/1000:.6f} "
+          f"mean_call_excess_pct={pct.mean():.6f}")
+PY
+)
+~~~
+
+`mean_call_excess_pct` 是每次调用先算（最慢 rank − 八卡均值）/ 八卡均值，再对 75,000 次调用取平均。每个 rank 的跨度在本卡时钟上相减。
