@@ -32,7 +32,7 @@ from ..ptx.tma import (
 from ..ptx.utils import (
     fence_gpu, fence_sys, sync_loader, sync_math, sync_tile,
     sync_activation, sync_weight, read_globaltimer, read_smid, sync_aligned,
-    elect_one_sync, warp_first_set_bit,
+    elect_one_sync, matching_lanes_u32, warp_first_set_bit,
 )
 from ..scheduler.sm90_gc_moe import claim_sm90_task
 from ..layout.sm90_gc_moe import get_role_shared_layout
@@ -135,7 +135,16 @@ class SM90GCMoERoleKernel:
         # per-layer `physical_to_logical_map` / `logical_count`.
         self.eco_per_layer = layout.eco_per_layer
         self.static_replicas = role == 5 and layout.static_replicas
-        if self.static_replicas:
+        self.self_route = self.eco and layout.self_route and role in (1, 9)
+        if self.self_route:
+            # Aligned 64-token top-k tile, inverse map, cumulative counts,
+            # one histogram per warp-sized chunk, and a dedicated TMA barrier.
+            self.sr_chunks = 64 * self.topk // 32
+            self.sr_table_bytes = 64 * self.topk * 8
+            self.sr_bar_offset = (self.sr_table_bytes + 4 * (
+                self.eco_logical + self.local * (1 + self.sr_chunks)) + 7) // 8 * 8
+            self.sr_bytes = (self.sr_bar_offset + 16 + 127) // 128 * 128
+        if self.static_replicas or self.self_route:
             self.replica_row_words = layout.views['eco_replica_index'].shape[1]
             self.replica_shared_words = self.replica_row_words - self.physical
         self.eco_meta_stride = (16 + int(getattr(config, 'eco_logical_experts', 0) or 0) * 16
@@ -152,7 +161,7 @@ class SM90GCMoERoleKernel:
         # plan handshake can be isolated from the split.
         self.eco_nosplit = _os.environ.get('GC_MOE_ECO_NOSPLIT') == '1'
         # [ECO-MEAS] cost-decomposition gates (compile-time, no runtime branch)
-        if (self.split_exchange or self.source_index_pull) and self.eco_nosplit:
+        if (self.split_exchange or self.source_index_pull or self.self_route) and self.eco_nosplit:
             raise ValueError('split exchange requires replica pulls to wait for plan readiness')
         self.eco_null_plan = bool(getattr(config, 'eco_null_plan', False))
         self.eco_no_auction = bool(getattr(config, 'eco_no_auction', False))
@@ -335,6 +344,8 @@ class SM90GCMoERoleKernel:
             # CTA can retire independently after the local publication barrier.
             self.threads, self.smem = 128, 0
             self.grid = min(schedule.grids[0], max(1, (config.tokens * self.topk + 127) // 128))
+            if self.self_route:
+                self.smem = self.sr_bytes
         elif role == 7:
             self.grid, self.threads, self.smem = 1, 32, 0
         elif role == 6:
@@ -347,6 +358,8 @@ class SM90GCMoERoleKernel:
             resource_role = 1 if role in (4, 8) else role - 1
             self.grid, self.threads = schedule.grids[resource_role], schedule.threads[resource_role]
             self.smem = schedule.smem[resource_role]
+        if self.self_route and role == 1 and not self.exchange_first and self.smem < self.sr_bytes:
+            raise ValueError('self-route scan exceeds dispatch shared storage')
         if role == 1 and self.single_push and self.grid < 2:
             raise ValueError('source push requires a sender and an independent destination publisher')
         if self.routed_n_factor == 2 and 2 * self.stage_bytes + 128 > self.smem:
@@ -418,7 +431,11 @@ class SM90GCMoERoleKernel:
         self.eco_tot_off = take(1)      # sum of T
         self.eco_flag_off = take(1)     # warm (1) / cold (0)
         if self.static_replicas:
-            self.eco_index_off = take(self.replica_shared_words)
+            # Larger placements that fit the scan planner may exceed the shared
+            # memory limit with a cached index. Preserve their usable plan path.
+            self.static_replicas = off + 4 * self.replica_shared_words <= 200 * 1024
+            if self.static_replicas:
+                self.eco_index_off = take(self.replica_shared_words)
         self.eco_smem = (off + 1023) // 1024 * 1024
         if self.eco_smem > 200 * 1024:
             raise ValueError(f'ECO plan smem {self.eco_smem} exceeds the 200 KB budget')
@@ -3040,8 +3057,103 @@ class SM90GCMoERoleKernel:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _receiver_indices(self, base: Uint64, peer_table: cute.Tensor, rank: Uint32,
+                          epoch: Uint32, scratch: cute.Pointer):
+        """Own one source at a time. All hosting ranks compact its gate IDs in identical order."""
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        lane = Uint32(tid % 32)
+        ids = cute.recast_ptr(scratch, dtype=Int64)
+        slot_of = cute.recast_ptr(scratch + self.sr_table_bytes, dtype=Uint32)
+        carry = slot_of + self.eco_logical
+        prefix = carry + self.local
+        bar = cute.recast_ptr(scratch + self.sr_bar_offset, dtype=Uint64)
+        state = cute.recast_ptr(scratch + self.sr_bar_offset + 8, dtype=Uint32)
+        if tid == 0:
+            state[0] = Uint32(0)
+            cute.arch.mbarrier_init(bar, 1)
+            cute.arch.mbarrier_init_fence()
+        for e in cutlass.range(tid, self.eco_logical, self.threads):
+            slot_of[Uint32(e)] = Uint32(0xffffffff)
+        cute.arch.sync_threads()
+        index = self._field(base, 'eco_replica_index', Uint32)
+        if cutlass.const_expr(self.eco_per_layer):
+            layer = (epoch + Uint32(self.n_layers - 1)) % Uint32(self.n_layers)
+            index = index + Uint64(layer) * Uint64(self.replica_row_words)
+        for s in cutlass.range(tid, self.local, self.threads):
+            packed = Uint32(index[self.replica_shared_words + rank * Uint32(self.local) + Uint32(s)])
+            if packed >> Uint32(16) != Uint32(0):
+                slot_of[packed & Uint32(0xffff)] = Uint32(s)
+        cute.arch.sync_threads()
+        for source in cutlass.range(block, self.ranks, self.grid):
+            src = Uint32(source)
+            remote = Uint64(peer_table[src])
+            head = self._field(remote, 'header', Uint32)
+            # The producer sets input_tokens before the system release in this epoch.
+            if tid == 0:
+                wait_epoch(head + 1, epoch, True)
+                state[1] = Uint32(ld_acquire_sys_u32(head + 2)) * Uint32(self.topk)
+            for s in cutlass.range(tid, self.local, self.threads):
+                carry[Uint32(s)] = Uint32(0)
+            cute.arch.sync_threads()
+            n = Uint32(state[1])
+            for first in cutlass.range(Uint32(0), n, 64 * self.topk):
+                start = Uint32(first)
+                length = min(Uint32(64 * self.topk), n - start)
+                if tid == 0:
+                    remote_ids = self._field(remote, 'topk_idx', Int64) + Uint64(start)
+                    bulk_g2s_1d(scratch, remote_ids, length * Uint32(8), bar)
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar, length * Uint32(8))
+                for c in cutlass.range(tid, self.sr_chunks * self.local, self.threads):
+                    prefix[Uint32(c)] = Uint32(0)
+                if tid == 0:
+                    phase = Uint32(state[0])
+                    cute.arch.mbarrier_wait(bar, phase)
+                    state[0] = phase ^ Uint32(1)
+                cute.arch.sync_threads()
+                waves = (64 * self.topk + self.threads - 1) // self.threads
+                slots = cute.make_rmem_tensor((waves,), Uint32)
+                priors = cute.make_rmem_tensor((waves,), Uint32)
+                for wave in cutlass.range_constexpr(waves):
+                    pos = Uint32(wave * self.threads) + Uint32(tid)
+                    slot = Uint32(0xffffffff)
+                    if pos < length:
+                        logical = Uint64(ids[pos])
+                        if logical < Uint64(self.eco_logical):
+                            slot = Uint32(slot_of[Uint32(logical)])
+                    mask = matching_lanes_u32(slot)
+                    prior = Uint32(cute.arch.popc(mask & ((Uint32(1) << lane) - Uint32(1))))
+                    slots[wave], priors[wave] = slot, prior
+                    if slot < Uint32(self.local) and prior == 0:
+                        prefix[(pos // Uint32(32)) * Uint32(self.local) + slot] = Uint32(cute.arch.popc(mask))
+                cute.arch.sync_threads()
+                for s in cutlass.range(tid, self.local, self.threads):
+                    slot = Uint32(s)
+                    total = Uint32(carry[slot])
+                    for chunk in cutlass.range_constexpr(self.sr_chunks):
+                        cell_id = Uint32(chunk * self.local) + slot
+                        count = Uint32(prefix[cell_id])
+                        prefix[cell_id] = total
+                        total += count
+                    carry[slot] = total
+                cute.arch.sync_threads()
+                for wave in cutlass.range_constexpr(waves):
+                    pos = Uint32(wave * self.threads) + Uint32(tid)
+                    slot = Uint32(slots[wave])
+                    if slot < Uint32(self.local):
+                        ord_ = Uint32(prefix[(pos // Uint32(32)) * Uint32(self.local) + slot]) + priors[wave]
+                        row = (Uint64(slot) * self.ranks + Uint64(src)) * self.capacity
+                        indices = self._field(base, 'source_index', Uint32)
+                        indices[row + Uint64(ord_)] = start + pos
+                cute.arch.sync_threads()
+            for s in cutlass.range(tid, self.local, self.threads):
+                out = self._field(base, 'self_route_counts', Uint32)
+                out[Uint32(s) * Uint32(self.ranks) + src] = carry[Uint32(s)]
+            cute.arch.sync_threads()
+
+    @cute.jit
     def _dispatch_exchange(self, base: Uint64, peers: cute.Pointer, rank: Uint32,
-                   tokens: Uint32, stream: cutlass.Constexpr):
+                   tokens: Uint32, stream: cutlass.Constexpr, scratch=None):
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         peer_table = cute.make_tensor(peers, cute.make_layout((self.ranks,)))
@@ -3098,10 +3210,11 @@ class SM90GCMoERoleKernel:
             if block == 0 and tid == 0:
                 ticket_out = self._field(base, 'push_ticket', Uint32)
                 ticket_out[0] = Uint32(0)
-        for e in cutlass.range(block * self.threads + tid, self.ranks * self.local,
-                               self.grid * self.threads):
-            out = cell(base, Uint64(self.off_send_count) + Uint64(e) * 4, Uint32)
-            out[0] = Uint32(0)
+        if cutlass.const_expr(not self.self_route):
+            for e in cutlass.range(block * self.threads + tid, self.ranks * self.local,
+                                   self.grid * self.threads):
+                out = cell(base, Uint64(self.off_send_count) + Uint64(e) * 4, Uint32)
+                out[0] = Uint32(0)
         if cutlass.const_expr(self.block_ready):
             # [ECO-BLKRDY] Reset the per-slot block counters for this call.
             # They are monotonic across calls otherwise, and the producer's
@@ -3160,89 +3273,97 @@ class SM90GCMoERoleKernel:
         if block == 0 and tid == 0:
             self._eco_tl_write(base, epoch, 8, read_globaltimer())      # push_begin
 
-        for route in cutlass.range(block * self.threads + tid, tokens * self.topk,
-                                   self.grid * self.threads):
-            expert_id = cell(base, Uint64(self.off_topk_idx) + Uint64(route) * 8, Int64)[0]
-            if cutlass.const_expr(self.eco):
-                # [ECO-SM90] `topk_idx` holds a LOGICAL expert id. Every active
-                # copy gets its own copy of the route, so each replica's pull
-                # phase can take its quota slice of the expert's canonical
-                # order (spec §5.6). A single-copy expert has one entry in
-                # `copies`, so it is written exactly once.
-                if expert_id >= 0 and expert_id < Int64(self.eco_logical):
-                    e = Uint32(expert_id)
-                    # ONE counter per logical expert: every copy of the expert
-                    # must see the SAME canonical order, because each copy
-                    # pulls the slice [quota_start, quota_start + quota) of it
-                    # (spec §5.6). A per-slot counter would give each copy a
-                    # different order, and the slices would overlap and lose
-                    # tokens.
-                    slot = atom_add_u32(
-                        self._field(base, 'send_count', Uint32) + e, Uint32(1))
+        if cutlass.const_expr(self.self_route):
+            if block == 0 and tid == 0:
+                st_release_u32(head + 1, epoch, True)
+            self._receiver_indices(base, peer_table, rank, epoch, scratch)
+            # Local readers need only this GPU's completed index/count rows.
+            # The existing all-rank compute_ready join retires old top-k readers.
+            self._dispatch_grid(base, head, epoch, 13, 14, False)
+        else:
+            for route in cutlass.range(block * self.threads + tid, tokens * self.topk,
+                                       self.grid * self.threads):
+                expert_id = cell(base, Uint64(self.off_topk_idx) + Uint64(route) * 8, Int64)[0]
+                if cutlass.const_expr(self.eco):
+                    # [ECO-SM90] `topk_idx` holds a LOGICAL expert id. Every active
+                    # copy gets its own copy of the route, so each replica's pull
+                    # phase can take its quota slice of the expert's canonical
+                    # order (spec §5.6). A single-copy expert has one entry in
+                    # `copies`, so it is written exactly once.
+                    if expert_id >= 0 and expert_id < Int64(self.eco_logical):
+                        e = Uint32(expert_id)
+                        # ONE counter per logical expert: every copy of the expert
+                        # must see the SAME canonical order, because each copy
+                        # pulls the slice [quota_start, quota_start + quota) of it
+                        # (spec §5.6). A per-slot counter would give each copy a
+                        # different order, and the slices would overlap and lose
+                        # tokens.
+                        slot = atom_add_u32(
+                            self._field(base, 'send_count', Uint32) + e, Uint32(1))
+                        if cutlass.const_expr(self.fixed_route_order):
+                            # In a controlled replay all source routes have a stable
+                            # ordinal within their logical expert. send_count still
+                            # counts every row for exchange. Warmup uses the sentinel.
+                            order = cell(base, Uint64(self.off_route_ordinal) + Uint64(route) * 4, Int32)[0]
+                            if order >= Int32(0):
+                                slot = Uint32(order)
+                            used = cell(base, Uint64(self.off_used_route_ordinal) + Uint64(route) * 4, Uint32)
+                            used[0] = slot
+                        # NOTE: `range_constexpr` unrolls in Python, so it cannot
+                        # contain `continue`; the two skip conditions are nested.
+                        if cutlass.const_expr(self.split_exchange or self.source_index_pull):
+                            first = self._eco_slot_of(base, e, 0)
+                            # Metadata packs active copies first; the next entry is
+                            # either another active slot, passive, or the sentinel.
+                            if not self._eco_has_replica(base, e):
+                                addr = (Uint64(self.off_source_index)
+                                        + ((Uint64(first % Uint32(self.local)) * self.ranks + rank)
+                                           * self.capacity + slot) * 4)
+                                dst_index = cell(Uint64(peer_table[first // self.local]), addr, Uint32)
+                                dst_index[0] = Uint32(route)
+                            elif cutlass.const_expr(self.source_index_pull):
+                                entry = cell(base, Uint64(self.off_source_routes) +
+                                             (Uint64(e) * self.capacity + slot) * 4, Uint32)
+                                entry[0] = Uint32(route)
+                            elif cutlass.const_expr(not self.fixed_route_order):
+                                saved = cell(base, Uint64(self.off_replica_ordinal) + Uint64(route) * 4, Uint32)
+                                saved[0] = slot
+                        else:
+                            send_index = Boolean(True)
+                            if cutlass.const_expr(self.single_push and stream):
+                                send_index = Boolean(False)
+                                if self._eco_has_replica(base, e):
+                                    local_index = self._field(base, 'source_routes', Uint32)
+                                    local_index[e * self.capacity + slot] = Uint32(route)
+                                if cutlass.const_expr(not self.fixed_route_order):
+                                    if not send_index:
+                                        saved = cell(base, Uint64(self.off_push_ordinal) + Uint64(route) * 4, Uint32)
+                                        saved[0] = slot
+                            if send_index:
+                                for k in cutlass.range_constexpr(self.eco_max_copies):
+                                    raw = self._eco_copy(base, e, k)
+                                    # 0x7FFF: unused entry; bit 15: passive copy
+                                    if raw != Uint32(0x7FFF) and (raw & Uint32(0x8000)) == Uint32(0):
+                                        s = raw & Uint32(0x7FFF)
+                                        dst = Uint64(peer_table[s // self.local])
+                                        addr = (Uint64(self.off_source_index)
+                                                + ((Uint64(s % Uint32(self.local)) * self.ranks + rank)
+                                                   * self.capacity + slot) * 4)
+                                        cell(dst, addr, Uint32)[0] = Uint32(route)
+                elif expert_id >= 0 and expert_id < self.ranks * self.local:
+                    expert_u = Uint32(expert_id)
+                    slot = atom_add_u32(self._field(base, 'send_count', Uint32) + expert_u, Uint32(1))
                     if cutlass.const_expr(self.fixed_route_order):
-                        # In a controlled replay all source routes have a stable
-                        # ordinal within their logical expert. send_count still
-                        # counts every row for exchange. Warmup uses the sentinel.
-                        order = cell(base, Uint64(self.off_route_ordinal) + Uint64(route) * 4, Int32)[0]
-                        if order >= Int32(0):
-                            slot = Uint32(order)
-                        used = cell(base, Uint64(self.off_used_route_ordinal) + Uint64(route) * 4, Uint32)
-                        used[0] = slot
-                    # NOTE: `range_constexpr` unrolls in Python, so it cannot
-                    # contain `continue`; the two skip conditions are nested.
-                    if cutlass.const_expr(self.split_exchange or self.source_index_pull):
-                        first = self._eco_slot_of(base, e, 0)
-                        # Metadata packs active copies first; the next entry is
-                        # either another active slot, passive, or the sentinel.
-                        if not self._eco_has_replica(base, e):
-                            addr = (Uint64(self.off_source_index)
-                                    + ((Uint64(first % Uint32(self.local)) * self.ranks + rank)
-                                       * self.capacity + slot) * 4)
-                            dst_index = cell(Uint64(peer_table[first // self.local]), addr, Uint32)
-                            dst_index[0] = Uint32(route)
-                        elif cutlass.const_expr(self.source_index_pull):
-                            entry = cell(base, Uint64(self.off_source_routes) +
-                                         (Uint64(e) * self.capacity + slot) * 4, Uint32)
-                            entry[0] = Uint32(route)
-                        elif cutlass.const_expr(not self.fixed_route_order):
-                            saved = cell(base, Uint64(self.off_replica_ordinal) + Uint64(route) * 4, Uint32)
-                            saved[0] = slot
-                    else:
-                        send_index = Boolean(True)
-                        if cutlass.const_expr(self.single_push and stream):
-                            send_index = Boolean(False)
-                            if self._eco_has_replica(base, e):
-                                local_index = self._field(base, 'source_routes', Uint32)
-                                local_index[e * self.capacity + slot] = Uint32(route)
-                            if cutlass.const_expr(not self.fixed_route_order):
-                                if not send_index:
-                                    saved = cell(base, Uint64(self.off_push_ordinal) + Uint64(route) * 4, Uint32)
-                                    saved[0] = slot
-                        if send_index:
-                            for k in cutlass.range_constexpr(self.eco_max_copies):
-                                raw = self._eco_copy(base, e, k)
-                                # 0x7FFF: unused entry; bit 15: passive copy
-                                if raw != Uint32(0x7FFF) and (raw & Uint32(0x8000)) == Uint32(0):
-                                    s = raw & Uint32(0x7FFF)
-                                    dst = Uint64(peer_table[s // self.local])
-                                    addr = (Uint64(self.off_source_index)
-                                            + ((Uint64(s % Uint32(self.local)) * self.ranks + rank)
-                                               * self.capacity + slot) * 4)
-                                    cell(dst, addr, Uint32)[0] = Uint32(route)
-            elif expert_id >= 0 and expert_id < self.ranks * self.local:
-                expert_u = Uint32(expert_id)
-                slot = atom_add_u32(self._field(base, 'send_count', Uint32) + expert_u, Uint32(1))
-                if cutlass.const_expr(self.fixed_route_order):
-                    ordinal = self._field(base, 'route_ordinal', Int32)[route]
-                    if ordinal >= Int32(0):
-                        slot = Uint32(ordinal)
-                    used = self._field(base, 'used_route_ordinal', Uint32)
-                    used[route] = slot
-                destination = Uint64(peer_table[expert_u // self.local])
-                address = Uint64(self.off_source_index) + ((Uint64(expert_u % self.local) * self.ranks + rank) * self.capacity + slot) * 4
-                route_out = cell(destination, address, Uint32)
-                route_out[0] = Uint32(route)
-        self._dispatch_grid(base, head, epoch, 13, 14, True)
+                        ordinal = self._field(base, 'route_ordinal', Int32)[route]
+                        if ordinal >= Int32(0):
+                            slot = Uint32(ordinal)
+                        used = self._field(base, 'used_route_ordinal', Uint32)
+                        used[route] = slot
+                    destination = Uint64(peer_table[expert_u // self.local])
+                    address = Uint64(self.off_source_index) + ((Uint64(expert_u % self.local) * self.ranks + rank) * self.capacity + slot) * 4
+                    route_out = cell(destination, address, Uint32)
+                    route_out[0] = Uint32(route)
+            self._dispatch_grid(base, head, epoch, 13, 14, True)
         # [PHASES] [21] = routing/count-exchange REALLY finished on this rank:
         # the second `_dispatch_grid` above already waited for all 24 CTAs, so
         # a plain store is exact here (every CTA arrives at the same barrier).
@@ -3270,10 +3391,10 @@ class SM90GCMoERoleKernel:
         head = self._field(base, 'header', Uint32)
         epoch = ld_acquire_gpu_u32(head)
         if cutlass.const_expr(not self.exchange_first):
-            self._dispatch_exchange(base, peers, rank, tokens, stream)
+            self._dispatch_exchange(base, peers, rank, tokens, stream, win)
         # [ECO-SM90] The plan was already woken before the push; nothing to do
         # here any more.
-        if cutlass.const_expr(not (self.single_push and stream)):
+        if cutlass.const_expr(not self.self_route and not (self.single_push and stream)):
             if tid < self.ranks:
                 wait_epoch(self._field(Uint64(peer_table[tid]), 'header', Uint32) + 1, epoch, True)
             cute.arch.sync_threads()
@@ -3430,9 +3551,13 @@ class SM90GCMoERoleKernel:
                 if warp == Uint32(0):
                     my_count = Uint32(0)
                     if lane < Uint32(self.ranks):
-                        source_base = Uint64(peer_table[lane])
-                        source_count = self._field(source_base, 'send_count', Uint32)
-                        my_count = ld_acquire_sys_u32(source_count + key)
+                        if cutlass.const_expr(self.self_route):
+                            local_counts = self._field(base, 'self_route_counts', Uint32)
+                            my_count = Uint32(local_counts[Uint32(expert) * Uint32(self.ranks) + Uint32(lane)])
+                        else:
+                            source_base = Uint64(peer_table[lane])
+                            source_count = self._field(source_base, 'send_count', Uint32)
+                            my_count = ld_acquire_sys_u32(source_count + key)
                     if lane < Uint32(self.ranks):
                         counts[lane] = my_count
                     cute.arch.sync_warp()
@@ -5590,7 +5715,11 @@ class SM90GCMoERoleKernel:
             slab = cute.recast_ptr(alloc.allocate(self.smem, 1024), dtype=Uint8)
             self._compute_shared(base, slab, tokens, sw1, ss1, sw2, ss2, clamp)
         elif cutlass.const_expr(self.role == 9):
-            if cutlass.const_expr(self.fixed_route_order):
+            if cutlass.const_expr(self.self_route):
+                alloc = cutlass.utils.SmemAllocator()
+                scratch = cute.recast_ptr(alloc.allocate(self.smem, 128), dtype=Uint8)
+                self._dispatch_exchange(base, peers, rank, tokens, self.stream_blocks, scratch)
+            elif cutlass.const_expr(self.fixed_route_order):
                 if self._field(base, 'replay_stream_mode', Uint32)[0] != Uint32(0):
                     self._dispatch_exchange(base, peers, rank, tokens, True)
                 else:

@@ -175,7 +175,7 @@ def _role_specs(config, layout, schedule, has_stats):
             continue
         if role == 9:
             exchange = SM90GCMoERoleKernel(config, layout, role, schedule, has_stats)
-            specs.append((exchange, (role, 0, exchange.threads, exchange.grid, ())))
+            specs.append((exchange, (role, exchange.smem, exchange.threads, exchange.grid, ())))
             continue
         if role == 7:
             gate = SM90GCMoERoleKernel(config, layout, role, schedule, has_stats)

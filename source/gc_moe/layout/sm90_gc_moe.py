@@ -48,6 +48,7 @@ class SM90GCBufferLayout:
     eco_per_layer: bool = field(init=False)
     eco_max_copies: int = field(init=False)
     static_replicas: bool = field(init=False)
+    self_route: bool = field(init=False)
     ir_steps: int = field(init=False)
     pull_trace: bool = field(init=False)
     release_trace: bool = field(init=False)
@@ -76,7 +77,7 @@ class SM90GCBufferLayout:
         object.__setattr__(self, 'n_layers', layers)
         object.__setattr__(self, 'eco_per_layer', self.eco and os.environ.get('GC_MOE_ECO_PER_LAYER', '1') == '1')
         object.__setattr__(self, 'eco_max_copies', min(width, ranks))
-        object.__setattr__(self, 'static_replicas', self.eco and os.getenv('GC_MOE_SM90_STATIC_REPLICAS') == '1')
+        object.__setattr__(self, 'static_replicas', self.eco and os.getenv('GC_MOE_SM90_STATIC_REPLICAS', '1' if ranks == 8 else '0') == '1')
         def optional_capacity(switch, default, count, default_count):
             if os.environ.get(switch, default) != '1':
                 return 0
@@ -110,6 +111,11 @@ class SM90GCBufferLayout:
         object.__setattr__(self, 'single_push', inbox or (self.eco and os.getenv('GC_MOE_SM90_SINGLE_PUSH') == '1'))
         object.__setattr__(self, 'source_index_pull', self.eco and os.getenv('GC_MOE_SM90_SOURCE_INDEX_PULL') == '1')
         object.__setattr__(self, 'split_exchange', self.eco and os.getenv('GC_MOE_SM90_SPLIT_EXCHANGE') == '1')
+        self_route = self.eco and os.getenv('GC_MOE_SM90_SELF_ROUTE') == '1'
+        if self_route and (ranks != 8 or topk != 6 or not self.static_replicas
+                           or self.fixed_route_order or self.single_push or self.split_exchange or self.source_index_pull):
+            raise ValueError('H20 self-route requires EP8 top-6 ECO with static replicas and plain index exchange')
+        object.__setattr__(self, 'self_route', self_route)
         views = {}
         cursor = 0
         def reserve(name, shape, dtype, itemsize):
@@ -450,6 +456,8 @@ class SM90GCBufferLayout:
             # Append the planner-only view so all existing workspace offsets stay stable.
             replica_capacity = min(experts, physical - experts)
             reserve('eco_replica_index', (layers, experts + 2 * physical + 1 + replica_capacity), 'int32', 4)
+        if self.self_route:
+            reserve('self_route_counts', (local, ranks), 'int32', 4)
         object.__setattr__(self, 'views', MappingProxyType(views))
         object.__setattr__(self, 'nbytes', align(cursor))
 

@@ -28,8 +28,9 @@ def register_live_rpc(worker, get_buffer):
             raise ValueError(f"unaligned decode epoch {first}")
         buf.live_first = first
         if hasattr(buf, "replica_pair"):
+            buf.replica_pair_replay = os.getenv("SM90_PAIR_REPLAY", str(int(buf.layout.static_replicas))) == "1"
             buf.replica_pair.begin(os.environ["SM90_REPLICA_BASE"], phase, buf.rank_idx,
-                                   replay=buf.layout.static_replicas)
+                                   replay=buf.replica_pair_replay)
         if phase == "measure":
             if buf.layout.ready_clocks:
                 buf.ready_clocks.zero_()
@@ -59,7 +60,7 @@ def register_live_rpc(worker, get_buffer):
         if hasattr(buf, "replica_pair"):
             if offset != 0 or steps != 1000:
                 raise ValueError("H20 replica comparison requires a single full phase")
-            buf.replica_pair.finish(directory, phase, buf.rank_idx, replay=buf.layout.static_replicas)
+            buf.replica_pair.finish(directory, phase, buf.rank_idx, replay=buf.replica_pair_replay)
         if phase == "stats":
             if os.environ["GC_MOE_MATRIX_ARM"] != "vanilla":
                 if offset == 0:
@@ -75,6 +76,17 @@ def register_live_rpc(worker, get_buffer):
             data["ready"] = buf.ready_clocks.index_select(0, idx).cpu().numpy()
             if offset == 0 and buf.rank_idx == 0:
                 np.save(Path(directory) / "installed-slots.npy", buf.slot_logical.cpu().numpy(), allow_pickle=False)
+        if os.getenv("SM90_SELF_ROUTE_PAIR") == "1":
+            # The last completed MoE layer still owns these compact valid rows.
+            # Read actual pull metadata and weights after the timed window.
+            n = counts[-1].long()
+            slot = torch.arange(len(n), device=n.device).repeat_interleave(n)
+            row = torch.arange(len(slot), device=n.device) - (n.cumsum(0) - n)[slot]
+            np.savez(Path(directory) / f"last-pulls-r{buf.rank_idx}.npz",
+                     source_ids=buf.replica_pair.ids[-1].cpu().numpy(),
+                     source_weights=buf.replica_pair.weights[-1].cpu().numpy(),
+                     slots=slot.cpu().numpy(), meta=buf.route_meta[slot, row].cpu().numpy(),
+                     weights=buf.route_weight[slot, row].cpu().numpy())
         if hasattr(buf, "replica_pair"):
             np.savez(Path(directory) / f"final-plan-r{buf.rank_idx}.npz",
                      quota=buf.eco_quota.cpu().numpy(), start=buf.eco_quota_start.cpu().numpy(),
@@ -97,6 +109,10 @@ def register_live_rpc(worker, get_buffer):
         first = int(buf.header[0].item())
         if (first - 1) % buf.layout.n_layers:
             raise ValueError("sample does not start at layer zero")
+        if os.getenv("SM90_SELF_ROUTE_PAIR") == "1":
+            # Force both post-window diagnostic replays to consume step 1000's bank.
+            buf.replica_pair.cursor.fill_(buf.replica_pair.calls - buf.layout.n_layers)
+            buf.replica_pair.replay.fill_(True)
         buf.sample_count.zero_()
         buf.sample_roles[:, 0].fill_(torch.iinfo(torch.int64).max)
         buf.sample_roles[:, 1].zero_()
@@ -112,6 +128,8 @@ def register_live_rpc(worker, get_buffer):
         buf = get_buffer()
         torch.cuda.synchronize()
         buf.stop_sample_replay_count()
+        if os.getenv("SM90_SELF_ROUTE_PAIR") == "1":
+            buf.replica_pair.replay.fill_(False)
         buf.sample_epoch.zero_()
         return buf.full_replays
 
@@ -125,7 +143,11 @@ def register_live_rpc(worker, get_buffer):
             raise ValueError("sample tile buffer overflow")
         if int(buf.pull_tl.view(256, -1)[epoch % 256, 0].item()) != epoch:
             raise ValueError("sample slot counts belong to a different epoch")
-        np.savez(Path(directory) / f"sample-r{buf.rank_idx}.npz", epoch=epoch,
+        extra = {}
+        if os.getenv("SM90_SELF_ROUTE_PAIR") == "1":
+            ticks = buf.pull_tl.view(256, -1)[epoch % 256]
+            extra["exchange_ticks_us"] = ticks[20:22].cpu().numpy()
+        np.savez(Path(directory) / f"sample-r{buf.rank_idx}.npz", epoch=epoch, **extra,
                  roles=buf.sample_roles.cpu().numpy(), tiles=buf.sample_tiles[:n].cpu().numpy(),
                  counts=buf.profile_slot_counts[epoch % 256].cpu().numpy(), pull_end=int(buf.sample_pull_end.item()))
         return True
@@ -141,6 +163,8 @@ def register_live_rpc(worker, get_buffer):
             out["launch_order"] = list(out["geometry"])
         if hasattr(buf, "replica_pair"):
             out["static_replicas"] = buf.layout.static_replicas
+            if os.getenv("SM90_SELF_ROUTE_PAIR") == "1":
+                out["self_route"] = buf.layout.self_route
         if buf.eco:
             peak_move, second_min_gain = prepared_peak_policy(buf.layout, size)
             out.update(price=prepared_matrix_price(buf.layout, size), peak_move=peak_move, second_min_gain=second_min_gain,

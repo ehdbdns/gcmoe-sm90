@@ -9,6 +9,7 @@ live24=0
 five_arms=0
 rr8_only=0
 replica_pair=0
+self_route_pair=0
 control_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
   sizes=("$3")
@@ -19,6 +20,12 @@ if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 
     arms=(vanilla rr rr8 eco8 eco12)
     if [[ $2 == --rr8-only ]]; then rr8_only=1; arms=(rr8); fi
   fi
+elif [[ $# == 2 && $2 == --self-route-pair ]]; then
+  sizes=(64)
+  arms=(eco8_static eco8_selfroute)
+  replica_pair=1
+  self_route_pair=1
+  live24=1
 elif [[ $# == 2 && $2 == --static-replica-pair ]]; then
   sizes=(64)
   arms=(eco8_scan eco8_static)
@@ -34,7 +41,7 @@ elif [[ $# == 2 && $2 == --second-peak ]]; then
   peak_study=1
   second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --live24|--live30|--rr8-only BS]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --self-route-pair | --live24|--live30|--rr8-only BS]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
@@ -48,6 +55,7 @@ if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
 if (( second_study )); then stamp="second-peak-256"; fi
 if (( live24 )); then stamp="live24-shared-dispatch-plan"; fi
 if (( replica_pair )); then stamp="static-replicas-eco8-bs64"; fi
+if (( self_route_pair )); then stamp="self-route-eco8-bs64"; fi
 if [[ -f $job/mode ]]; then
   [[ $(cat "$job/mode") == "$stamp" ]] || { echo "job belongs to another experiment" >&2; exit 2; }
 elif (( peak_study || live24 )) && [[ -e $job/measurement.sha ]]; then
@@ -85,7 +93,8 @@ export GC_MOE_LONG_COST=1 GC_MOE_STEP_PROFILE=1 GC_MOE_ECO_TRACE=1 GC_MOE_PULL_T
 export GC_MOE_IR_STEP=0 GC_MOE_LAYERS=40 GC_MOE_NO_PREFETCH=1 GC_MEASURE_LOAD=0
 if (( live24 )); then export SM90_LIVE_24=1 GC_MOE_SM90_SHARED_DISPATCH_PLAN=1; fi
 if (( replica_pair )); then
-  export SM90_REPLICA_PAIR=1 SM90_REPLICA_BASE="$job/bs64/eco8_scan/finished"
+  export SM90_REPLICA_PAIR=1 SM90_REPLICA_BASE="$job/bs64/${arms[0]}/finished"
+  export SM90_SELF_ROUTE_PAIR=$self_route_pair
 fi
 py="$GC_ENV/bin/python"
 report="$control_dir/live_grid_report.py"
@@ -133,9 +142,12 @@ for size in "${sizes[@]}"; do
     fi
     if (( replica_pair )); then
       arm=eco
-      export GC_MOE_SM90_STATIC_REPLICAS=0 GC_MOE_SM90_PEAK_MOVE=1 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7
-      if [[ $variant == eco8_static ]]; then
-        export GC_MOE_SM90_STATIC_REPLICAS=1
+      export GC_MOE_SM90_STATIC_REPLICAS=1 GC_MOE_SM90_SELF_ROUTE=0
+      export SM90_PAIR_REPLAY=0 GC_MOE_SM90_PEAK_MOVE=1 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7
+      if [[ $variant == eco8_scan ]]; then export GC_MOE_SM90_STATIC_REPLICAS=0; fi
+      if [[ $variant == eco8_selfroute ]]; then export GC_MOE_SM90_SELF_ROUTE=1; fi
+      if [[ $variant == "${arms[1]}" ]]; then
+        export SM90_PAIR_REPLAY=1
         test -s "$SM90_REPLICA_BASE/row.json" || { echo "baseline route bank incomplete"; exit 1; }
       fi
     fi
@@ -203,7 +215,9 @@ for size in "${sizes[@]}"; do
   done
 done
 if (( replica_pair )); then
-  CUDA_VISIBLE_DEVICES="" "$py" "$control_dir/static_replica_report.py" "$job"
+  args=()
+  if (( self_route_pair )); then args+=(--self-route); fi
+  CUDA_VISIBLE_DEVICES="" "$py" "$control_dir/static_replica_report.py" "$job" "${args[@]}"
 elif (( live24 )); then
   receipt_args=()
   if (( five_arms )); then receipt_args+=(--include-rr8); fi

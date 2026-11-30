@@ -1,9 +1,9 @@
 """Compare two BS64/rank ECO8 live runs on the same stored source routes."""
+import argparse
 import csv
 import json
 from pathlib import Path
 import shutil
-import sys
 
 import numpy as np
 
@@ -21,21 +21,24 @@ def write_csv(path, rows):
         w.writerows(rows)
 
 
-def compare(job):
+def compare(job, self_route=False):
     out = job / "comparison"
     out.mkdir(exist_ok=True)
     checks = {}
     timings = []
     rows = []
     stages = []
-    for i, arm in enumerate(("eco8_scan", "eco8_static")):
+    arms = ("eco8_static", "eco8_selfroute") if self_route else ("eco8_scan", "eco8_static")
+    for i, arm in enumerate(arms):
         d = job / "bs64" / arm / "finished"
         run = read(d / "run.json")
         row = read(d / "row.json")
         if (run["bs_per_rank"], run["global_streams"], run["variant"], run["continuous_kv"]) != (64, 512, "eco8", True):
             raise ValueError(f"unexpected workload for {arm}")
-        if [r["static_replicas"] for r in run["setup"]] != [bool(i)] * 8:
+        if [r["static_replicas"] for r in run["setup"]] != [bool(self_route or i)] * 8:
             raise ValueError(f"wrong planner switch on {arm}")
+        if self_route and [r.get("self_route") for r in run["setup"]] != [bool(i)] * 8:
+            raise ValueError(f"wrong self-route mode on {arm}")
         dest = out / arm
         dest.mkdir(exist_ok=True)
         for file in ("run.json", "row.json", "installed-slots.npy"):
@@ -48,7 +51,22 @@ def compare(job):
         layout = np.load(d / "installed-slots.npy", allow_pickle=False)
         if layout.shape != (40, 448):
             raise ValueError(f"unexpected installed placement {layout.shape}")
-        setup = [{k: v for k, v in r.items() if k != "static_replicas"}
+        if self_route:
+            from self_route_report import check_pulls, write_traces
+            checks[f"{arm}_unique_source_tokens_and_weights"] = check_pulls(d, layout[-1].reshape(8, 56)) == 3072
+            if "error" in diagnostic:
+                raise ValueError(f"{arm} layer-8 diagnostic: {diagnostic['error']}")
+            ranks_sampled = write_traces(d, dest, sorted(run["setup"], key=lambda r: r["rank"]), bool(i))
+            sample_counts = [r["slot_counts"] for r in ranks_sampled]
+            row.update(layer8_exchange_mean_us=float(np.mean([r["exchange_us"] for r in ranks_sampled])),
+                       layer8_exchange_peak_us=max(r["exchange_us"] for r in ranks_sampled),
+                       layer8_peak_graph_to_first_routed_us=max(r["first_routed_us"] for r in ranks_sampled
+                                                                if r["first_routed_us"] is not None))
+            if i:
+                checks["sample_layer8_slot_counts"] = sample_counts == base_sample_counts
+            else:
+                base_sample_counts = sample_counts
+        setup = [{k: v for k, v in r.items() if k not in ("static_replicas", "self_route")}
                  for r in sorted(run["setup"], key=lambda s: s["rank"])]
         signature = dict(setup=setup, prompts=run["prompts_sha256"], prefill=run["prefill_steps"])
         if not i:
@@ -110,16 +128,18 @@ def compare(job):
                          plan_peak_p95_us=float(np.percentile(longest, 95)),
                          graph_slow_ready_wait_us=float(waits[g.argmax(axis=0), np.arange(len(moe))].mean())))
     passed = all(checks.values())
+    baseline = "static" if self_route else "scan"
     for row in rows:
-        row["vs_scan_moe_pct"] = 100 * (row["moe_us"] / rows[0]["moe_us"] - 1) if passed else None
-        row["vs_scan_plan_pct"] = 100 * (row["plan_peak_us"] / rows[0]["plan_peak_us"] - 1) if passed else None
+        row[f"vs_{baseline}_moe_pct"] = 100 * (row["moe_us"] / rows[0]["moe_us"] - 1) if passed else None
+        row[f"vs_{baseline}_plan_pct"] = 100 * (row["plan_peak_us"] / rows[0]["plan_peak_us"] - 1) if passed else None
     write_csv(out / "main_table.csv", rows)
     write_csv(out / "plan_stages.csv", stages)
     windows = []
     for start in range(0, 1000, 50):
         before, after = [t[start:start + 50].mean() for t in timings]
-        windows.append(dict(first_step=start + 1, last_step=start + 50, scan_us=before, static_us=after,
-                            vs_scan_moe_pct=100*(after/before-1) if passed else None))
+        candidate = "selfroute" if self_route else "static"
+        windows.append({"first_step": start + 1, "last_step": start + 50, f"{baseline}_us": before,
+                        f"{candidate}_us": after, f"vs_{baseline}_moe_pct": 100*(after/before-1) if passed else None})
     write_csv(out / "windows.csv", windows)
     (out / "checks.json").write_text(json.dumps({"paired": passed, "checks": checks}, indent=2))
     if not passed:
@@ -128,4 +148,8 @@ def compare(job):
 
 
 if __name__ == "__main__":
-    compare(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job", type=Path)
+    parser.add_argument("--self-route", action="store_true")
+    args = parser.parse_args()
+    compare(args.job.resolve(), args.self_route)

@@ -29,6 +29,15 @@ def test_index():
         off = SM90GCBufferLayout(*args)
         with patch.dict(os.environ, GC_MOE_SM90_STATIC_REPLICAS="1"):
             on = SM90GCBufferLayout(*args)
+    with patch.dict(os.environ, GC_MOE_LAYERS="2", GC_MOE_ECO_PER_LAYER="1"):
+        os.environ.pop("GC_MOE_SM90_STATIC_REPLICAS", None)
+        default = SM90GCBufferLayout(*args)
+        assert default == on and not default.self_route
+        with patch.dict(os.environ, GC_MOE_SM90_SELF_ROUTE="1"):
+            receiver = SM90GCBufferLayout(*args)
+            assert receiver.static_replicas and receiver.self_route
+            assert receiver.views["self_route_counts"].shape == (physical // 8, 8)
+            assert all(receiver.views[k] == v for k, v in default.views.items())
     assert off != on and "eco_replica_index" not in off.views
     assert all(on.views[k] == v for k, v in off.views.items())
     assert on.views["eco_replica_index"].offset >= off.nbytes

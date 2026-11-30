@@ -16,6 +16,15 @@ def elect_one_sync(*, loc=None, ip=None) -> Boolean:
 
 
 @dsl_user_op
+def matching_lanes_u32(value: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Full-warp mask of lanes with the same value, used for stable compaction."""
+    mask = llvm.inline_asm(T.i32(), [value.ir_value(loc=loc, ip=ip)],
+                           'match.any.sync.b32 $0, $1, 0xffffffff;', '=r,r',
+                           has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(mask)
+
+
+@dsl_user_op
 def read_clock64(*, loc=None, ip=None) -> Uint64:
     """Read the per-SM cycle counter used by the reference wait deadlines."""
     return Uint64(nvvm.read_ptx_sreg_clock64(T.i64(), loc=loc, ip=ip))
