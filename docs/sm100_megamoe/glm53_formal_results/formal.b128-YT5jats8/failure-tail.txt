@@ -1,0 +1,100 @@
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:30:36 [topk_topp_sampler.py:124] Using FlashInfer for top-p & top-k sampling.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:30:36 [torch_utils.py:286] Reducing Torch threads from 32 to 1 for serving. Set OMP_NUM_THREADS in the external environment to override.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:30:36 [interface.py:692] Setting kv cache block size to 64 for DEEPSEEK_V32_INDEXER/FLASHINFER_MLA_SPARSE backend(s).
+[GLM HBM] after GC packing rank=2 free=212896645120 total=287428771840
+[GLM load] rank=2 vLLM read 256/256 routed expert IDs, vLLM=108.1s GC=221.8s
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:30:54 [model_runner.py:407] Model loading took 65.7 GiB memory and 395.454372 seconds
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:30:54 [interface.py:692] Setting kv cache block size to 64 for DEEPSEEK_V32_INDEXER/FLASHINFER_MLA_SPARSE backend(s).
+[GLM HBM] after GC packing rank=1 free=212892450816 total=287428771840
+[GLM load] rank=1 vLLM read 256/256 routed expert IDs, vLLM=109.0s GC=242.7s
+[GLM HBM] after GC packing rank=7 free=212897234944 total=287428771840
+[GLM load] rank=7 vLLM read 256/256 routed expert IDs, vLLM=115.2s GC=246.8s
+[GLM HBM] after GC packing rank=5 free=212897103872 total=287428771840
+[GLM load] rank=5 vLLM read 256/256 routed expert IDs, vLLM=115.7s GC=246.9s
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:14 [model_runner.py:407] Model loading took 65.7 GiB memory and 416.058489 seconds
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:14 [interface.py:692] Setting kv cache block size to 64 for DEEPSEEK_V32_INDEXER/FLASHINFER_MLA_SPARSE backend(s).
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:18 [model_runner.py:407] Model loading took 65.7 GiB memory and 420.438986 seconds
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:18 [interface.py:692] Setting kv cache block size to 64 for DEEPSEEK_V32_INDEXER/FLASHINFER_MLA_SPARSE backend(s).
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:18 [model_runner.py:407] Model loading took 65.7 GiB memory and 420.555230 seconds
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:18 [interface.py:692] Setting kv cache block size to 64 for DEEPSEEK_V32_INDEXER/FLASHINFER_MLA_SPARSE backend(s).
+(MainProcess pid=4144827) INFO 11-30 23:31:18 [torch_utils.py:286] Reducing Torch threads from 32 to 1 for serving. Set OMP_NUM_THREADS in the external environment to override.
+(MainProcess pid=4144827) INFO 11-30 23:31:18 [utils.py:343] Using LBNHC KV cache layout.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:19 [flashinfer_all_reduce.py:224] Initialized FlashInfer Allreduce norm fusion workspace with backend=mnnvl
+[2026-11-30 23:31:21.095] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.120] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.142] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.183] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.207] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.242] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.295] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+[2026-11-30 23:31:21.346] [info] TRT-LLM fused MoE cooperative launch SM allocation: 140 SMs used for MoE, 8 SMs reserved for overlapping kernels (total SMs: 148)
+(Worker_TP4_EP4 pid=4156264) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP6_EP6 pid=4156268) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP3_EP3 pid=4156262) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.21 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:31:23 [gpu_worker.py:603] Initial free memory 265.22 GiB, reserved 184.0 GiB memory for KV Cache as specified by kv_cache_memory_bytes config and skipped memory profiling. This does not respect the gpu_memory_utilization config. Only use kv_cache_memory_bytes config when you want manual control of KV cache memory size. If OOM'ed, check the difference of initial free memory between the current run and the previous run where kv_cache_memory_bytes is suggested and update it correspondingly.
+(MainProcess pid=4144827) INFO 11-30 23:31:23 [kv_cache_utils.py:2464] GPU KV cache size: 2,105,519 tokens, Maximum concurrency for 2,464 tokens per request: 854.51x
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:23 [indexer.py:896] DSA indexer decode path: use_flattening=False supports_varlen=True (next_n=1, use_fp4_cache=False)
+(Worker_TP6_EP6 pid=4156268) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP4_EP4 pid=4156264) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP3_EP3 pid=4156262) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:31:23 [kernel_warmup.py:172] JIT kernel warmup starting.
+
+JIT kernel warmup (80 compile keys):   0%|          | 0/6 [00:00<?, ?kernel/s](Worker_TP6_EP6 pid=4156268) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP4_EP4 pid=4156264) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+
+JIT kernel warmup (80 compile keys): 100%|██████████| 6/6 [00:00<00:00, 62.19kernel/s, ConvertReqIndexToGlobalIndexKernel (4 keys)]
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.10s.
+(Worker_TP3_EP3 pid=4156262) INFO 11-30 23:31:23 [kernel_warmup.py:185] JIT kernel warmup finished in 0.11s.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:23 [kernel_warmup.py:94] Warming up ll_bf16 router GEMM kernels for shapes: ((6144, 256),).
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:25 [kernel_warmup.py:255] Skipping FlashInfer autotune because it is disabled.
+
+Capturing CUDA graphs (FULL):   0%|          | 0/1 [00:00<?, ?it/s]
+Capturing CUDA graphs (FULL): 100%|██████████| 1/1 [00:01<00:00,  1.09s/it]
+Capturing CUDA graphs (FULL): 100%|██████████| 1/1 [00:01<00:00,  1.09s/it]
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:31:35 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP3_EP3 pid=4156262) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP4_EP4 pid=4156264) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP6_EP6 pid=4156268) INFO 11-30 23:31:36 [model_runner.py:1087] Graph capturing finished in 2 secs, took 0.27 GiB
+(Worker_TP2_EP2 pid=4156260) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP7_EP7 pid=4156270) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP3_EP3 pid=4156262) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP5_EP5 pid=4156266) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP1_EP1 pid=4156258) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP4_EP4 pid=4156264) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(Worker_TP6_EP6 pid=4156268) INFO 11-30 23:31:36 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(MainProcess pid=4144827) INFO 11-30 23:31:36 [core.py:380] init engine (profile, create kv cache, warmup model) took 17.97 s
+(MainProcess pid=4144827) INFO 11-30 23:31:38 [hf.py:646] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+(MainProcess pid=4144827) WARNING 11-30 23:31:39 [input_processor.py:375] Passing raw prompts to InputProcessor is deprecated and will be removed in the future. You should instead pass the outputs of Renderer.render_cmpl() or Renderer.render_chat().
+(MainProcess pid=4144827) WARNING 11-30 23:31:39 [input_processor.py:332] VLLM_DISABLE_REQUEST_ID_RANDOMIZATION is set and will be removed in a future release. Duplicate externally-provided request IDs may cause failures and/or subtle correctness errors.
+[GLM] eco8_combine stats: continuing with this engine's resident KV
+eco8_combine stats complete
+[GLM] eco8_combine measure: continuing with this engine's resident KV
+eco8_combine measure complete
+(MainProcess pid=4144827) INFO 11-30 23:34:51 [multiproc_executor.py:474] [shutdown] Executor: waiting for worker exit count=8
+(Worker_TP0_EP0 pid=4156254) INFO 11-30 23:34:51 [multiproc_executor.py:838] Parent process exited, terminating worker queues
+(MainProcess pid=4144827) WARNING 11-30 23:34:56 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+(MainProcess pid=4144827) WARNING 11-30 23:35:00 [multiproc_executor.py:496] [shutdown] Executor: workers still running after SIGTERM; sending SIGKILL count=8
+2026-11-30T23:35:22+08:00 released eco8_combine
+Traceback (most recent call last):
+  File "/data0/home/admin/workspace/glm53-work/bs128-summary-five-90882a36/repo/scripts/sm100/glm53_matrix.py", line 789, in <module>
+    reduce(root, completed)
+  File "/data0/home/admin/workspace/glm53-work/bs128-summary-five-90882a36/repo/scripts/sm100/glm53_matrix.py", line 674, in reduce
+    raise ValueError("invalid routed cost or timestamp span")
+ValueError: invalid routed cost or timestamp span
