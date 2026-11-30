@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 job=$(realpath "${1:?pass the formal.XXXXXXXX path created during bootstrap}")
-unset GLM_RAW_NATUREAL GLM_CANONICAL_CONTROL GLM_CANONICAL_PAIR GLM_SELF_ROUTE_REFERENCE GC_MOE_SM100_SELF_ROUTE GLM_FAST_GRID GC_MOE_SM100_COUNT_FIRST GLM_COUNT_FIRST GC_MOE_SM100_SHARED_PREFETCH GLM_SHARED_PREFETCH GC_MOE_SM100_ORDERED_START GLM_ORDERED_START GLM_PEAK_TWO GLM_DISPATCH_PAIR GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+unset GLM_PORT_PAIR GC_MOE_SM100_ECO_PORT GLM_RAW_NATUREAL GLM_CANONICAL_CONTROL GLM_CANONICAL_PAIR GLM_SELF_ROUTE_REFERENCE GC_MOE_SM100_SELF_ROUTE GLM_FAST_GRID GC_MOE_SM100_COUNT_FIRST GLM_COUNT_FIRST GC_MOE_SM100_SHARED_PREFETCH GLM_SHARED_PREFETCH GC_MOE_SM100_ORDERED_START GLM_ORDERED_START GLM_PEAK_TWO GLM_DISPATCH_PAIR GLM_FIRST_L1_PAIR GLM_SLOT_TOTALS GLM_SINGLETON_COUNTS GLM_SPLIT_INDEX_REFERENCE GLM_COMPACT_B128 GLM_ECO_ONLY GLM_REFIT4 GLM_SLOT_BUDGETS GLM_ARM_LABEL GLM_GRID_SOURCE
+if [[ ${2:-} == --ports-bs64 ]]; then
+  [[ $# == 3 ]] || exit 2
+  export GLM_PORT_PAIR=1
+  set -- "$1" --self-route-bs64 "$3"
+fi
 if [[ ${2:-} == --natureal-bs64 ]]; then
   [[ $# == 3 ]] || { echo "expected --natureal-bs64 HISTORICAL_RESULTS" >&2; exit 2; }
   export GLM_RAW_NATUREAL=1
@@ -118,7 +123,9 @@ if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
   echo "$GLM_GRID_SOURCE" > "$results/streams-per-rank"
 fi
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then echo '["vanilla","rr","eco8","eco12"]' > "$results/scheduled-arms.json"; fi
-if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
+if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
+  echo '["eco8_combine","eco8_fused_plan"]' > "$results/scheduled-arms.json"
+elif [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
   echo '["eco8","eco8_canonical"]' > "$results/scheduled-arms.json"
 elif [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
   echo '["eco8"]' > "$results/scheduled-arms.json"

@@ -75,7 +75,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["eco8", "eco8_canonical"] and os.getenv("GLM_CANONICAL_PAIR") == "1")
+        if ((arms == ["eco8_combine", "eco8_fused_plan"] and os.getenv("GLM_PORT_PAIR") == "1")
+                or (arms == ["eco8", "eco8_canonical"] and os.getenv("GLM_CANONICAL_PAIR") == "1")
                 or (arms == ["eco8"] and os.getenv("GLM_SELF_ROUTE_REFERENCE"))
                 or (arms == ["vanilla", "rr", "eco8"] and os.getenv("GLM_FAST_GRID") == "1")
                 or (arms == ["eco8_count_first"] and os.getenv("GLM_COUNT_FIRST") == "1")
@@ -91,7 +92,7 @@ def collect(root, out, rc):
             shutil.copy2(path, out / path.name)
     if (root / "canonical-control.json").is_file():
         receipt["control_reuse"] = json.loads((root / "canonical-control.json").read_text())
-    for item in ("upstream-comparison.json", "canonical-control.json", "canonical-pair.json", "self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("ports-comparison.json", "upstream-comparison.json", "canonical-control.json", "canonical-pair.json", "self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)
@@ -112,7 +113,7 @@ def collect(root, out, rc):
             if not f.is_file():
                 continue
             rel = f.relative_to(root)
-            public = f.name in ("setup.json", "result.json", "memory.json", "first-step-order.json", "count-first-output.json", "prefetch-output.json", "timing-result.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
+            public = f.name in ("setup.json", "result.json", "memory.json", "first-step-order.json", "count-first-output.json", "prefetch-output.json", "timing-result.json", "port-output.json") or f.name.endswith((".perfetto.json", ".ranks.json"))
             if not public and receipt.get("fairness_audit") == "skipped":
                 receipt["files"].append({"path": str(rel), "bytes": f.stat().st_size})
                 continue

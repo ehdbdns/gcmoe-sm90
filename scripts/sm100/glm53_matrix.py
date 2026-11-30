@@ -25,6 +25,7 @@ if COUNT_FIRST:
     if not (SHARED_PREFETCH and PEAK_TWO) or ORDERED_START:
         raise ValueError("count-first requires the concurrent prefetch ECO8 base")
     PAIR_ARMS = ("eco8_count_first",)
+PORT_PAIR = os.getenv("GLM_PORT_PAIR") == "1"
 CANONICAL_PAIR = os.getenv("GLM_CANONICAL_PAIR") == "1"
 SELF_ROUTE = bool(os.getenv("GLM_SELF_ROUTE_REFERENCE"))
 if FAST_GRID:
@@ -35,6 +36,10 @@ if CANONICAL_PAIR:
     if not (FAST_GRID and SELF_ROUTE):
         raise ValueError("canonical pair requires BS64 history")
     PAIR_ARMS = ("eco8", "eco8_canonical")
+if PORT_PAIR:
+    if not (SELF_ROUTE and FAST_GRID) or CANONICAL_PAIR:
+        raise ValueError("isolated ports need the historical ECO8 route banks")
+    PAIR_ARMS = ("eco8_combine", "eco8_fused_plan")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in ((64, 128, 256) if FAST_GRID else (32, 64, 128)):
@@ -56,6 +61,8 @@ NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_forma
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
 if PEAK_TWO:
     SLOT_BUDGETS[PAIR_ARMS[0]] = 8
+if PORT_PAIR:
+    SLOT_BUDGETS.update(dict.fromkeys(PAIR_ARMS, 8))
 if CANONICAL_PAIR:
     SLOT_BUDGETS["eco8_canonical"] = 8
 if DISPATCH_PAIR:
@@ -182,6 +189,8 @@ def validate_refit_setup(arm, setup, native_setup=None):
         roles[0], roles[1] = roles[1], roles[0]
     if arm == "eco8_count_first":
         roles.insert(0, [6, 0, 1])
+    if arm == "eco8_fused_plan":
+        roles = [[1, 0, 12], [2, 1, 136]]
     roles.append([3, 1, 128 if SOURCE == 256 else 64])
     if len(setup) != 8 or (native_setup is not None and len(native_setup) != 8):
         raise ValueError(f"{arm}: expected eight current and eight reference ranks")
@@ -189,6 +198,8 @@ def validate_refit_setup(arm, setup, native_setup=None):
         expected = dict(rank=rank, slots=slots,
                         block_m=BLOCK_M, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
                         eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
+        if PORT_PAIR:
+            expected.update(eager_combine=arm == "eco8_combine", fused_dispatch=arm == "eco8_fused_plan")
         if COUNT_FIRST:
             expected["count_first_active"] = True
         if SHARED_PREFETCH or (FAST_GRID and eco):
@@ -299,8 +310,10 @@ def arm_run(root, arm):
     elif FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
+        if PORT_PAIR and arm == "eco8_fused_plan":
+            result["start_policy"] = "dispatch_with_embedded_plan_and_independent_compute"
         if SELF_ROUTE:
-            expected_scan = arm == "eco8_canonical" if CANONICAL_PAIR else True
+            expected_scan = arm == "eco8_canonical" if CANONICAL_PAIR else not PORT_PAIR
             if any(w.get("self_route_active") is not expected_scan for w in result["setup"]):
                 raise ValueError(f"{arm}: unexpected dispatch binary on one or more ranks")
     if PERFORMANCE_PAIR:
@@ -418,15 +431,15 @@ def arm_run(root, arm):
         elapsed_key = phase + ("_wall_s" if PERFORMANCE_PAIR else "_wall_s_with_audit")
         result[elapsed_key] = time.monotonic() - t
         print(f"{arm} {phase} complete", flush=True)
-    if SHARED_PREFETCH:
+    if SHARED_PREFETCH or PORT_PAIR:
         # All timed replays and timing snapshots are complete. Reuse the loaded layer.
         pending = folder / "timing-result.json"
         pending.write_text(json.dumps(result, indent=2))
         checks = rpc("glm_check_shared_prefetch")
-        output_name = "count-first-output.json" if COUNT_FIRST else "prefetch-output.json"
+        output_name = "port-output.json" if PORT_PAIR else "count-first-output.json" if COUNT_FIRST else "prefetch-output.json"
         (folder / output_name).write_text(json.dumps(checks, indent=2) + "\n")
         from glm53_shared_prefetch import check_outputs
-        check_outputs(checks)
+        check_outputs(checks, rows=SOURCE if PORT_PAIR else 128)
         pending.replace(folder / "result.json")
         return
     if arm == "vanilla":
@@ -666,7 +679,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         refs.update({k: float(v["moe_us"]) for k, v in baseline_rows().items() if k in ("vanilla", "rr")})
     for row in summaries:
         if SELF_ROUTE:
-            row.update(self_route=not CANONICAL_PAIR or row["arm"] == "eco8_canonical",
+            row.update(self_route=not PORT_PAIR and (not CANONICAL_PAIR or row["arm"] == "eco8_canonical"),
                        comparison_source="historical formal.b64-fjrShEpV" if not CANONICAL_PAIR else "paired eco8")
             if CANONICAL_PAIR:
                 row["vs_paired_eco8_pct"] = 100 * (row["moe_us"] / refs["eco8"] - 1)
@@ -736,6 +749,11 @@ if __name__ == "__main__":
         for arm in measured:
             for layer in LAYERS:
                 export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
+        if PORT_PAIR:
+            from glm53_split_index import check_dispatch_pair_samples
+            from glm53_self_route import port_report
+            check_dispatch_pair_samples(root, measured, LAYERS)
+            port_report(root, measured)
         if FAST_GRID and "eco8" in measured:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, measured if CANONICAL_PAIR else ("eco8",), LAYERS)

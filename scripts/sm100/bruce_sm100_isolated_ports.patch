@@ -1,0 +1,550 @@
+diff --git a/gc_moe/eco/eco_unit_kernel.cu b/gc_moe/eco/eco_unit_kernel.cu
+index 887f668..e7d1cca 100644
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -77,9 +77,16 @@ __device__ __forceinline__ int pcost(const int& yy, const int& pp, const int& rr
+     return kWB * b + (b > 0 ? kWA : 0) + kBM * yy + pp * rr;
+ }
+ 
++#ifdef ECO_IN_DISPATCH
++extern "C" __device__ __noinline__ void eco_plan_in_dispatch(
++    const int* meta, uint8_t* buffer, uint16_t* state, const uint64_t* peers,
++    uint32_t rank, uint32_t num_tokens) {
++    int* const stats = nullptr;
++#else
+ extern "C" __global__ void __launch_bounds__(ECO_THREADS, 1)
+ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, const uint64_t* peers,
+                 uint32_t rank, uint32_t num_tokens) {
++#endif
+     // Count gathering
+     __shared__ alignas(16) uint16_t counts[kE];
+     __shared__ alignas(16) uint32_t route_count[kE];
+diff --git a/gc_moe/eco/plan.py b/gc_moe/eco/plan.py
+index fc09b39..146aafe 100644
+--- a/gc_moe/eco/plan.py
++++ b/gc_moe/eco/plan.py
+@@ -81,7 +81,7 @@ def _source_digest() -> str:
+ @lru_cache(maxsize=64)
+ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_base: int,
+                      topk_offset: int, topk: int, capacity: int, unit: tuple,
+-                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0) -> bytes:
++                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0, fused: bool = False) -> bytes:
+     """Cubin of the plan role (`eco_unit_kernel.cu`, ECO_UNIT_THREADS threads) for one (P, R, E) configuration,
+     buffer layout (`eco_base`: the buffer's ECO region, `GCBufferLayout.eco_base`) and `unit` build (see
+     `eco_unit_config`)."""
+@@ -112,13 +112,15 @@ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_ba
+     defines.update(zip(('UNIT_BM', 'UNIT_WB', 'UNIT_WA', 'UNIT_NR', 'UNIT_NRC', 'UNIT_HOP2'), unit))
+     flags = [f'-D{k}={v}u' if k.startswith('OFF_') else f'-D{k}={v}' for k, v in sorted(defines.items())]
+     key = hashlib.sha256((_source_digest() + ' '.join(flags) + arch).encode()).hexdigest()[:32]
+-    path = os.path.join(_cache_dir(), f'eco_plan_{key}.cubin')
++    suffix = 'ptx' if fused else 'cubin'
++    path = os.path.join(_cache_dir(), f'eco_plan_{key}.{suffix}')
+     if not os.path.exists(path):
+         # Temporary file in the cache directory: the rename stays on one filesystem (atomic)
+         fd, out = tempfile.mkstemp(suffix='.cubin', dir=os.path.dirname(path))
+         os.close(fd)
+         try:
+-            cmd = [_nvcc(), '-cubin', '-std=c++17', '-O3', f'-arch={arch}', '-lineinfo', *flags,
++            mode = ['-ptx', '-rdc=true', '-DECO_IN_DISPATCH=1'] if fused else ['-cubin', '-lineinfo']
++            cmd = [_nvcc(), *mode, '-std=c++17', '-O3', f'-arch={arch}', *flags,
+                    os.path.join(_SOURCE_DIR, 'eco_unit_kernel.cu'),
+                    '-o', out]
+             result = subprocess.run(cmd, capture_output=True, text=True)
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 15bf321..a7c3df3 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -118,6 +118,7 @@ from ..ptx.utils import (
+     warpgroup_reg_alloc,
+     warpgroup_reg_dealloc,
+ )
++from ..ptx.ld_st import call_eco_plan_in_role1
+ from ..scheduler.gc_moe import (
+     GCBlockPhase,
+     TASK_EMPTY_CONSUMERS,
+@@ -287,7 +288,7 @@ class GCMoERoleKernel:
+                  routed_weight_linger: bool = False,
+                  eco_logical_experts: int = 0, eco_trace: bool = False,
+                  cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0,
+-                 shared_prefetch: bool = False):
++                 shared_prefetch: bool = False, eager_combine: bool = False, fused_dispatch: bool = False):
+         if role_config.role != role or role_config.block_m != block_m:
+             raise ValueError('kernel role/block M differs from its host configuration')
+         math_stages = role_config.num_stages
+@@ -303,6 +304,8 @@ class GCMoERoleKernel:
+             raise ValueError('GC math pipeline needs 2..32 TMA stages')
+         if not 0 < nvlink_timeout_secs <= 2_147_483_647:
+             raise ValueError('NVLink barrier timeout must fit positive INT_MAX seconds')
++        self.fused_dispatch = bool(role == 1 and fused_dispatch)
++        self.eager_combine = bool(role == 3 and eco_logical_experts and eager_combine)
+         self.role = role
+         self.trace_offset = trace_offset
+         self.trace_capacity = trace_capacity
+@@ -709,7 +712,7 @@ class GCMoERoleKernel:
+                        num_tokens: Uint32, y_out: cute.Tensor,
+                        block, physical_warp, lane,
+                        combine_smem: cute.Pointer,
+-                       combine_bars: cute.Pointer, ready_epoch: Uint64) -> None:
++                       combine_bars: cute.Pointer, ready_epoch: Uint64, tensor_maps) -> None:
+         combine_chunks = self.combine_chunks
+         chunk_bytes = self.combine_chunk_bytes
+         u4_per_lane = self.combine_uint4_per_lane
+@@ -747,7 +750,12 @@ class GCMoERoleKernel:
+             if cutlass.const_expr(self.shared_experts > 0):
+                 if token_chunk < num_tokens * Uint32(combine_chunks):
+                     _initialize_private_combine_bar(bar)
+-            if cutlass.const_expr(self.eco):
++            ready_cache = Uint32(0)
++            if cutlass.const_expr(self.eager_combine):
++                meta = cute.recast_ptr(tensor_maps.iterator, dtype=Uint32)
++                mask_offset = ld_volatile_u32(meta + 14)
++                mask_table = meta + mask_offset
++            if cutlass.const_expr(self.eco and not self.eager_combine):
+                 # Logical route IDs have no unique physical owner after auction.
+                 # Acquire every possible writer once per active reduction warp.
+                 peer = Uint32(lane)
+@@ -760,61 +768,122 @@ class GCMoERoleKernel:
+                 token = token_chunk // Uint32(combine_chunks)
+                 chunk = token_chunk % Uint32(combine_chunks)
+                 chunk_offset = chunk * Uint32(chunk_bytes)
+-                lane_valid = False
+-                routed_peer = Uint32(0)
+-                if lane < self.topk:
+-                    routed_expert = routes[token * Uint32(self.topk) + lane]
+-                    lane_valid = routed_expert < Uint64(self.route_experts)
+-                    if lane_valid:
+-                        routed_peer = Uint32(routed_expert) // Uint32(self.local_experts)
+-                # All lanes vote; invalid routes never form a peer pointer.
+-                # Duplicate owners may acquire the same publication twice.
+-                if cutlass.const_expr(not self.eco):
+-                    peer_ready = not lane_valid
++                if cutlass.const_expr(self.eager_combine):
++                    # Eager Split-TMA: immediately launch `bulk_g2s_1d` for the local Shared slot + all already-ready
++                    # Routed slots BEFORE spinning on straggler peers, hiding peer wait underneath 15KB local HBM TMA!
++                    lane_valid = False
++                    peer_mask = Uint32(0)
++                    if lane < self.topk:
++                        routed_expert = routes[token * Uint32(self.topk) + lane]
++                        lane_valid = routed_expert < Uint64(self.route_experts)
++                        if lane_valid:
++                            # Legacy metadata has no mask section. Wait for all peers in that case.
++                            peer_mask = Uint32((1 << self.num_ranks) - 1)
++                            if mask_offset != Uint32(0):
++                                peer_mask = ld_volatile_u32(mask_table + Uint32(routed_expert))
++                    if cutlass.const_expr(self.shared_experts > 0):
++                        if lane == self.topk:
++                            lane_valid = True
++                            peer_mask = Uint32(0)
++                    mask = Uint32(cute.arch.vote_ballot_sync(lane_valid))
++                    tma_store_wait_0()
++                    cute.arch.sync_warp()
++                    need_all = cute.arch.warp_redux_sync(peer_mask if lane_valid else Uint32(0), 'or')
++                    if (need_all & ~ready_cache) != Uint32(0):
++                        obs0 = False
++                        if ((ready_cache >> lane) & Uint32(1)) == Uint32(0) and lane < Uint32(self.num_ranks):
++                            obs0 = ld_acquire_sys_u64(ready + lane * Uint32(2)) >= ready_epoch
++                        ready_cache |= Uint32(cute.arch.vote_ballot_sync(obs0))
++                    slot_rdy0 = lane_valid and ((peer_mask & ~ready_cache) == Uint32(0))
++                    eager_mask = Uint32(cute.arch.vote_ballot_sync(slot_rdy0)) & mask
++                    late_mask = mask & ~eager_mask
++                    if mask != Uint32(0):
++                        if elect_one_sync():
++                            expect = Uint32(cute.arch.popc(mask)) * Uint32(chunk_bytes)
++                            cute.arch.mbarrier_arrive_and_expect_tx(bar, expect)
++                            for g in cutlass.range_constexpr(combine_slots):
++                                if ((eager_mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
++                                    src = combine + (Uint64(slot_of[g]) * Uint64(self.capacity) + Uint64(token)) * Uint64(self.hidden * 2) + Uint64(chunk_offset)
++                                    bulk_g2s_1d(
++                                        combine_smem + (Uint32(slot_of[g]) * Uint32(COMBINE_WARPS) + epi_warp) * Uint32(chunk_bytes),
++                                        src, Uint32(chunk_bytes), bar)
+                     wait_start = read_clock64()
+-                    while cute.arch.vote_ballot_sync(peer_ready) != Uint32(0xffffffff):
+-                        if lane_valid and not peer_ready:
+-                            peer_ready = ld_acquire_sys_u64(
+-                                ready + routed_peer * Uint32(2)) == ready_epoch
+-                        if Uint64(read_clock64() - wait_start) >= Uint64(60 * 2000000000):
+-                            if not peer_ready:
+-                                cute.printf('GC token readiness timeout rank={} peer={}',
+-                                            rank_idx, routed_peer)
++                    if late_mask != Uint32(0):
++                        while (need_all & ~ready_cache) != Uint32(0):
++                            obs_w = False
++                            if ((ready_cache >> lane) & Uint32(1)) == Uint32(0) and lane < Uint32(self.num_ranks):
++                                obs_w = ld_acquire_sys_u64(ready + lane * Uint32(2)) >= ready_epoch
++                            ready_cache |= Uint32(cute.arch.vote_ballot_sync(obs_w))
++                            if Uint64(read_clock64() - wait_start) >= Uint64(60 * 2000000000):
+                                 device_trap()
+-                # Transfer selected-lane acquires to the elected TMA loader.
+-                cute.arch.sync_warp()
+-                if cutlass.const_expr(self.shared_experts > 0):
+-                    if lane == self.topk:
+-                        lane_valid = True
+-                mask = Uint32(cute.arch.vote_ballot_sync(lane_valid))
+-                # Retire the previous chunk's output before any fetch plane
+-                # reuses the aliased slot-0 region, also when this chunk has
+-                # no valid route and only writes zeros. The wait is per-thread
+-                # and only the elected lane issued the store, so converge the
+-                # warp before any lane touches the plane.
+-                tma_store_wait_0()
+-                cute.arch.sync_warp()
+-                if mask != Uint32(0):
+-                    if elect_one_sync():
+-                        expect = Uint32(0)
+-                        for g in cutlass.range_constexpr(combine_slots):
+-                            if ((mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
+-                                expect += Uint32(chunk_bytes)
+-                        cute.arch.mbarrier_arrive_and_expect_tx(bar, expect)
+-                        for g in cutlass.range_constexpr(combine_slots):
+-                            if ((mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
+-                                src = combine + \
+-                                    (Uint64(slot_of[g]) * Uint64(self.capacity) +
+-                                     Uint64(token)) * Uint64(self.hidden * 2) + \
+-                                    Uint64(chunk_offset)
+-                                bulk_g2s_1d(
+-                                    combine_smem +
+-                                    (Uint32(slot_of[g]) * Uint32(COMBINE_WARPS) + epi_warp) *
+-                                    Uint32(chunk_bytes), src,
+-                                    Uint32(chunk_bytes), bar)
++                        cute.arch.sync_warp()
++                        if elect_one_sync():
++                            for g in cutlass.range_constexpr(combine_slots):
++                                if ((late_mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
++                                    src = combine + (Uint64(slot_of[g]) * Uint64(self.capacity) + Uint64(token)) * Uint64(self.hidden * 2) + Uint64(chunk_offset)
++                                    bulk_g2s_1d(
++                                        combine_smem + (Uint32(slot_of[g]) * Uint32(COMBINE_WARPS) + epi_warp) * Uint32(chunk_bytes),
++                                        src, Uint32(chunk_bytes), bar)
++                    if mask != Uint32(0):
++                        cute.arch.sync_warp()
++                        cute.arch.mbarrier_wait(bar, phase)
++                        phase ^= Uint32(1)
++                else:
++                    lane_valid = False
++                    routed_peer = Uint32(0)
++                    if lane < self.topk:
++                        routed_expert = routes[token * Uint32(self.topk) + lane]
++                        lane_valid = routed_expert < Uint64(self.route_experts)
++                        if lane_valid:
++                            routed_peer = Uint32(routed_expert) // Uint32(self.local_experts)
++                    # All lanes vote; invalid routes never form a peer pointer.
++                    # Duplicate owners may acquire the same publication twice.
++                    if cutlass.const_expr(not self.eco):
++                        peer_ready = not lane_valid
++                        wait_start = read_clock64()
++                        while cute.arch.vote_ballot_sync(peer_ready) != Uint32(0xffffffff):
++                            if lane_valid and not peer_ready:
++                                peer_ready = ld_acquire_sys_u64(
++                                    ready + routed_peer * Uint32(2)) == ready_epoch
++                            if Uint64(read_clock64() - wait_start) >= Uint64(60 * 2000000000):
++                                if not peer_ready:
++                                    cute.printf('GC token readiness timeout rank={} peer={}',
++                                                rank_idx, routed_peer)
++                                    device_trap()
++                    # Transfer selected-lane acquires to the elected TMA loader.
++                    cute.arch.sync_warp()
++                    if cutlass.const_expr(self.shared_experts > 0):
++                        if lane == self.topk:
++                            lane_valid = True
++                    mask = Uint32(cute.arch.vote_ballot_sync(lane_valid))
++                    # Retire the previous chunk's output before any fetch plane
++                    # reuses the aliased slot-0 region, also when this chunk has
++                    # no valid route and only writes zeros. The wait is per-thread
++                    # and only the elected lane issued the store, so converge the
++                    # warp before any lane touches the plane.
++                    tma_store_wait_0()
+                     cute.arch.sync_warp()
+-                    cute.arch.mbarrier_wait(bar, phase)
+-                    phase ^= Uint32(1)
++                    if mask != Uint32(0):
++                        if elect_one_sync():
++                            expect = Uint32(0)
++                            for g in cutlass.range_constexpr(combine_slots):
++                                if ((mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
++                                    expect += Uint32(chunk_bytes)
++                            cute.arch.mbarrier_arrive_and_expect_tx(bar, expect)
++                            for g in cutlass.range_constexpr(combine_slots):
++                                if ((mask >> Uint32(slot_of[g])) & Uint32(1)) != Uint32(0):
++                                    src = combine + \
++                                        (Uint64(slot_of[g]) * Uint64(self.capacity) +
++                                         Uint64(token)) * Uint64(self.hidden * 2) + \
++                                        Uint64(chunk_offset)
++                                    bulk_g2s_1d(
++                                        combine_smem +
++                                        (Uint32(slot_of[g]) * Uint32(COMBINE_WARPS) + epi_warp) *
++                                        Uint32(chunk_bytes), src,
++                                        Uint32(chunk_bytes), bar)
++                        cute.arch.sync_warp()
++                        cute.arch.mbarrier_wait(bar, phase)
++                        phase ^= Uint32(1)
+                 reduced = cute.make_rmem_tensor((u4_per_lane * 8,), Float32)
+                 for index in cutlass.range_constexpr(u4_per_lane * 8):
+                     reduced[index] = Float32(0)
+@@ -915,7 +984,8 @@ class GCMoERoleKernel:
+             pull = cute.recast_ptr(slab + self.shared_layout.pull, dtype=Uint32)
+             pull_bar = cute.recast_ptr(slab + self.shared_layout.dispatch_bars, dtype=Uint64)
+             self._initialize_shared_storage(slab, Uint32(physical_warp), Uint32(lane))
+-            warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
++            if cutlass.const_expr(not self.fused_dispatch):
++                warpgroup_reg_dealloc(48 if self.local_experts <= 64 else 96)
+             # Dual-buffered receive signals: replay N publishes and reads
+             # generation parity & 1; role 3 flips the persistent parity
+             # word after consuming each replay, and the replay that retires
+@@ -1052,6 +1122,12 @@ class GCMoERoleKernel:
+                 if lane == Uint32(0):
+                     self._eco_trace(signals, 31, 2)
+             grid_sync(signals, Uint32(block), Uint32(tid), self.dispatch_sms, 0)
++            # All CTAs contributed singleton indices and ordinals. The last
++            # CTA now splits into 18 auction/index warps and six pull warps.
++            if cutlass.const_expr(self.fused_dispatch):
++                if block == Uint32(self.dispatch_sms - 1) and physical_warp < Uint32(18):
++                    call_eco_plan_in_role1(tensor_maps.iterator, signals.iterator, rank_idx, num_tokens)
++
+             if cutlass.const_expr(self.eco):
+                 # All dispatch CTAs have staged their original per-expert
+                 # ordinals. The plan can now consume them independently of pull.
+@@ -1190,6 +1266,11 @@ class GCMoERoleKernel:
+             # tokens; the pool-block prefix advances by each expert's padded
+             # M-block count. Only the TMA and final L1 release elect a lane.
+             token_idx = Uint32(block) * Uint32(self.dispatch_warps) + Uint32(physical_warp)
++            if cutlass.const_expr(self.fused_dispatch):
++                if block == Uint32(self.dispatch_sms - 1):
++                    # The 18 planner warps exit at the end of their device call.
++                    token_idx -= Uint32(18)
++
+             current_expert = Int32(-1)
+             expert_start = Uint32(0)
+             expert_end = Uint32(0)
+@@ -1476,7 +1557,7 @@ class GCMoERoleKernel:
+                         self._event(signals, now, 11, block, physical_warp, token_idx, current_expert,
+                                     pull_token // self.block_m, src_rank, pull_token % self.block_m, token_topk)
+                 cute.arch.sync_warp()
+-                token_idx += Uint32(self.dispatch_sms * self.dispatch_warps)
++                token_idx += Uint32(self.dispatch_sms * self.dispatch_warps - (18 if self.fused_dispatch else 0))
+                 if cutlass.const_expr(self.eco):
+                     if eco_plan_loaded == Uint32(0) and token_idx >= eco_fixed_tokens:
+                         self._eco_load_plan(signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, lane)
+@@ -2416,7 +2497,7 @@ class GCMoERoleKernel:
+                         self._measurement(signals, 12, read_globaltimer(), True)
+                 self._role3_combine(signals, rank_idx, num_tokens, y_out,
+                                     block, physical_warp, lane,
+-                                    combine_smem, combine_bars, ready_epoch)
++                                    combine_smem, combine_bars, ready_epoch, tensor_maps)
+                 if cutlass.const_expr(self.trace_offset):
+                     if elect_one_sync():
+                         tma_store_wait_0()
+diff --git a/gc_moe/jit_kernels/heuristics/gc_moe.py b/gc_moe/jit_kernels/heuristics/gc_moe.py
+index 2bc5e49..52b2626 100644
+--- a/gc_moe/jit_kernels/heuristics/gc_moe.py
++++ b/gc_moe/jit_kernels/heuristics/gc_moe.py
+@@ -129,7 +129,7 @@ class RoleConfig:
+ 
+ @lru_cache(maxsize=256)
+ def get_role_config(role: int, block_m: int, num_experts: int,
+-                    hidden: int, *, local_experts: int) -> RoleConfig:
++                    hidden: int, *, local_experts: int, fused_dispatch: bool = False) -> RoleConfig:
+     if role not in (1, 2, 3) or block_m not in CANDIDATE_BLOCK_M or block_m % 16:
+         raise ValueError('invalid GC role/block M')
+     pull_bytes = hidden
+@@ -142,6 +142,8 @@ def get_role_config(role: int, block_m: int, num_experts: int,
+     # Large local expert tables need 96 registers per dispatch thread.
+     # Keep that path within the per-SM register budget.
+     routing_warps = (24 if local_experts <= 64 else 12) if block_m >= 96 else 8
++    if role == 1 and fused_dispatch:
++        routing_warps = 24
+     dispatch_threads = routing_warps * 32 if role == 1 else 128
+     dispatch_warps = dispatch_threads // 32
+     smem_cd = align(max(2 * store1 * 64 * 2, 2 * store2 * 128 * 2), 1024)
+diff --git a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+index c9535d1..4e713d2 100644
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -422,10 +422,44 @@ def _order_role2_value_formals(ptx: str, map_count: int) -> str:
+     return ptx.replace(original, ',\n'.join(ordered), 1)
+ 
+ 
++def _link_dispatch_plan(dispatch: str, planner: str) -> str:
++    """Link the original warm auction as a device function of the dispatch entry."""
++    header, count = re.subn(r'(?s)^.*?\.address_size[ \t]+64[^\n]*\n', '', planner, count=1)
++    if count != 1 or '.func eco_plan_in_dispatch(' not in header or '.entry ' in header:
++        raise ValueError("unexpected NVCC fused planner module")
++    marker = r'//\s*ECO_FUSED_PLAN_CALL\s+(\S+)\s*,\s*(\S+)\s*,\s*(\S+)\s*,\s*(\S+)\s+END_ECO_FUSED_PLAN_CALL'
++    calls = list(re.finditer(marker, dispatch))
++    if len(calls) != 1:
++        raise ValueError("expected exactly one fused auction call")
++    meta, buf, rank, tokens = calls[0].groups()
++    body = f"""{{
++        .param .b64 p0, p1, p2, p3;
++        .param .b32 p4, p5;
++        .reg .b64 state, peers;
++        ld.param.u64 state, [eco_state_arg];
++        ld.param.u64 peers, [eco_peers_arg];
++        st.param.b64 [p0], {meta};
++        st.param.b64 [p1], {buf};
++        st.param.b64 [p2], state;
++        st.param.b64 [p3], peers;
++        st.param.b32 [p4], {rank};
++        st.param.b32 [p5], {tokens};
++        call.uni eco_plan_in_dispatch, (p0, p1, p2, p3, p4, p5);
++        exit;
++    }}"""
++    dispatch = dispatch[:calls[0].start()] + body + dispatch[calls[0].end():]
++    last = _entry_formals(dispatch)[-1]
++    dispatch = dispatch.replace(last, last + ',\n\t.param .u64 eco_state_arg,\n\t.param .u64 eco_peers_arg', 1)
++    entry = re.search(r'(?m)^\.visible[ \t]+\.entry\b', dispatch)
++    if entry is None:
++        raise ValueError("missing CuTe dispatch entry")
++    return dispatch[:entry.start()] + header + '\n' + dispatch[entry.start():]
++
++
+ def _assemble_role_value_params(ptx: str, role: int,
+                                 dump_dir: str, *, target: str,
+                                 use_small_tile_path: bool,
+-                                ptxas_options: tuple[str, ...] = PTXAS_OPTIONS, eco: bool = False) -> tuple[str, bytes, str]:
++                                ptxas_options: tuple[str, ...] = PTXAS_OPTIONS, eco: bool = False, fused_ptx: bytes = b"") -> tuple[str, bytes, str]:
+     """Build each role with relative peer value, plus role2's value maps."""
+     map_count = 22 if use_small_tile_path else 18
+     ptx = _clean_cute_ptx(ptx)
+@@ -455,6 +489,9 @@ def _assemble_role_value_params(ptx: str, role: int,
+                 ptx, map_ordinal, 128, 128, raw_param_address=True)
+         ptx = _convert_role2_map_uses(ptx, map_count)
+         ptx = _order_role2_value_formals(ptx, map_count)
++    if fused_ptx:
++        ptx = _link_dispatch_plan(ptx, fused_ptx.decode())
++        ptxas_options = (*ptxas_options, '--maxrregcount=80')
+     return assemble_ptx(ptx, dump_dir, f"role{role}_value_params",
+                                 target=target, ptxas_options=ptxas_options)
+ 
+@@ -590,7 +627,12 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     _eco_helper = eco and os.environ.get('GC_MOE_ECO_HELPER') == '1'
+     if _eco_helper and plan_on_dispatch:
+         raise ValueError('ECO tail helper requires GC_MOE_ECO_PLAN_DISPATCH=0')
+-    dispatch_sms = context.dispatch_sms - int(plan_on_dispatch)
++    fused_dispatch = eco and os.environ.get("GC_MOE_SM100_ECO_PORT") == "dispatch"
++    if fused_dispatch and not (plan_on_dispatch and sym_buffer.group.size() == 8 and
++                               config.block_m == 32 and config.local_experts == 40 and
++                               config.tokens == 64 and context.dispatch_sms == 12):
++        raise ValueError("the fused auction launch requires the BS64 EP8 ECO8 partition")
++    dispatch_sms = context.dispatch_sms - int(plan_on_dispatch and not fused_dispatch)
+     compute_sms = context.compute_sms - (2 if eco and not plan_on_dispatch else 0)
+     if dispatch_sms < 1 or compute_sms < 2:
+         raise ValueError('ECO partition leaves too few workers')
+@@ -615,7 +657,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     role_configs = tuple(get_role_config(role, config.block_m,
+                                          sym_buffer.num_experts,
+                                          config.hidden,
+-                                         local_experts=config.local_experts)
++                                         local_experts=config.local_experts, fused_dispatch=fused_dispatch)
+                          for role in (1, 2, 3))
+     role_resources = tuple((item.num_stages, item.dynamic_smem, item.threads)
+                            for item in role_configs)
+@@ -638,7 +680,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     shared_prefetch = (eco and not _eco_helper and config.shared_experts == 1
+                        and (config.tokens, config.block_m) in ((64, 32), (128, 64), (256, 96))
+                        and os.environ.get('GC_MOE_SM100_SHARED_PREFETCH') == '1')
+-    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
++    eager_combine = eco and sym_buffer.group.size() <= 32 and os.environ.get("GC_MOE_SM100_ECO_PORT") == "combine"
++    plan_key = (fused_dispatch, eager_combine, eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights, stats,
+                        nvlink_timeout_secs, routed_weight_linger,
+@@ -667,7 +710,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                 role_kernels = []
+                 for index, role in enumerate((1, 2, 3)):
+                     role_kernel = GCMoERoleKernel(
+-                        role, dispatch_sms, compute_sms,
++                        role, (dispatch_sms - 1 if fused_dispatch and role != 1 else dispatch_sms), compute_sms,
+                         config.block_m, config.hidden, config.intermediate,
+                         config.tokens, sym_buffer.group.size(), config.local_experts,
+                         config.shared_experts,
+@@ -684,7 +727,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                         has_stats=stats is not None,
+                         nvlink_timeout_secs=nvlink_timeout_secs,
+                         routed_weight_linger=routed_weight_linger,
+-                        role_config=role_configs[index],
++                        role_config=role_configs[index], eager_combine=eager_combine,
++                        fused_dispatch=fused_dispatch,
+                         combine_geometry=combine_geometry if role == 3 else None,
+                         eco_logical_experts=eco_logical, eco_trace=False,
+                         shared_prefetch=role == 2 and shared_prefetch, **trace)
+@@ -732,6 +776,11 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                     stats_view = from_dlpack(stats) if stats is not None else signal_view
+                     rank_view, token_view = Uint32(0), Uint32(0)
+                     clamp_view, alpha_view = Float32(0.0), Float32(1.0)
++                    fused_ptx = compile_eco_plan(
++                        sym_buffer.num_experts, sym_buffer.group.size(), eco_logical,
++                        layout.eco_base, layout.views['topk_idx'].offset, sym_buffer.num_topk,
++                        sym_buffer.num_max_tokens_per_rank, unit, arch=compiler_target,
++                        measurement_offset=trace["trace_offset"], fused=True) if fused_dispatch else b""
+                     compiled_binaries = []
+                     for index, (role, role_kernel) in enumerate(zip((1, 2, 3), role_kernels)):
+                         compile_args = ((signal_view, peer_view, rank_view, token_view,
+@@ -751,7 +800,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                                 ptx, role, dump_dir, target=compiler_target,
+                                 use_small_tile_path=small_tile_path,
+                                 ptxas_options=compiler_identity.ptxas_options,
+-                                eco=eco and role == 1))
++                                eco=eco and role == 1, fused_ptx=fused_ptx if role == 1 else b""))
+                         role_config = role_configs[index]
+                         compiled_binaries.append(RoleBinary(
+                             role, cubin, (max(role_config.dynamic_smem, align(role_config.shared_layout.field_end, 16)
+@@ -761,7 +810,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                             dispatch_sms if role == 1 else
+                             compute_sms if role == 2 else
+                             role_kernel.finalize_sms))
+-                    if eco:
++                    if eco and not fused_dispatch:
+                         # ECO plan role: nvcc cubin, static shared memory, one CTA on the dispatch SM left free
+                         compiled_binaries.append(RoleBinary(
+                             ECO_PLAN_ROLE,
+@@ -808,7 +857,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+         prepared.maps[i * 128:(i + 1) * 128]) for i in range(map_count))
+     # Role3 retains its original 8-byte unused CuTe pointer formal. Role2
+     # carries the configuration-selected 128-byte descriptor values.
+-    role3_map_arg = ctypes.c_void_p(sym_buffer.buffer.data_ptr())
++    role3_map_arg = ctypes.c_void_p(eco_meta.data_ptr() if eager_combine else sym_buffer.buffer.data_ptr())
+     y_arg = ctypes.c_void_p(y.data_ptr())
+     stats_arg = ctypes.c_void_p(stats.data_ptr() if stats is not None else
+                                sym_buffer.buffer.data_ptr())
+@@ -828,7 +877,11 @@ def prepare_role_binaries(config, y: torch.Tensor,
+             if torch.cuda.is_current_stream_capturing():
+                 raise RuntimeError('run ECO GC MoE once outside graph capture first')
+             peers = _ECO_PEER_TABLES[key] = torch.tensor(key[1], dtype=torch.int64, device=sym_buffer.buffer.device)
+-        arguments += ((ctypes.c_void_p(eco_meta.data_ptr()), ctypes.c_void_p(sym_buffer.buffer.data_ptr()),
++        if fused_dispatch:
++            arguments = (role1_args + (ctypes.c_void_p(eco_state.data_ptr() if eco_state is not None else 0),
++                                       ctypes.c_void_p(peers.data_ptr())), *arguments[1:])
++        else:
++            arguments += ((ctypes.c_void_p(eco_meta.data_ptr()), ctypes.c_void_p(sym_buffer.buffer.data_ptr()),
+                        ctypes.c_void_p(eco_state.data_ptr() if eco_state is not None else 0),
+                        ctypes.c_void_p(0), ctypes.c_void_p(peers.data_ptr()),
+                        ctypes.c_uint32(sym_buffer.rank_idx), ctypes.c_uint32(config.tokens)),)
+@@ -837,6 +890,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                            clamp_arg, alpha_arg, *map_args),)
+     if eco:
+         # The untimed A/A/B replay checks the role actually bound to each graph.
++        context.last_fused_dispatch = fused_dispatch
++        context.last_port_cubins = prepared.binaries[0].cubin, prepared.binaries[2].cubin
++        context.last_eager_combine = eager_combine
+         context.last_compute_prefetch = shared_prefetch, prepared.binaries[1].cubin
+     return list(prepared.binaries), arguments
+ 
+diff --git a/gc_moe/ptx/ld_st.py b/gc_moe/ptx/ld_st.py
+index 6071a3f..b9d3eae 100644
+--- a/gc_moe/ptx/ld_st.py
++++ b/gc_moe/ptx/ld_st.py
+@@ -529,3 +529,16 @@ def st_global_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Non
+     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+                     'st.global.u32 [$0], $1;', 'l,r',
+                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++
++@dsl_user_op
++def call_eco_plan_in_role1(meta_ptr: cute.Pointer, buf_ptr: cute.Pointer,
++                           rank: Uint32, num_tokens: Uint32, *, loc=None, ip=None) -> None:
++    llvm.inline_asm(
++        None,
++        [meta_ptr.toint(loc=loc, ip=ip).ir_value(),
++         buf_ptr.toint(loc=loc, ip=ip).ir_value(),
++         rank.ir_value(loc=loc, ip=ip),
++         num_tokens.ir_value(loc=loc, ip=ip)],
++        '// ECO_FUSED_PLAN_CALL $0 , $1 , $2 , $3 END_ECO_FUSED_PLAN_CALL',
++        'l,l,r,r,~{memory}',
++        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)

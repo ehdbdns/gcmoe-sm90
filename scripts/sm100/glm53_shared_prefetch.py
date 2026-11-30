@@ -24,7 +24,7 @@ def historical_moe():
     return float(read_row(BASE, "eco8_peak2")["moe_us"])
 
 
-def replay_layer(s, *, count_first=False):
+def replay_layer(s, *, count_first=False, port=None):
     # Runs outside the two timing windows, on all ranks of the existing process group.
     import torch
     import torch.distributed as dist
@@ -34,7 +34,7 @@ def replay_layer(s, *, count_first=False):
     from gc_moe.jit_kernels.impls.sm100_fp8_fp4_gc_moe import prepare_role_binaries
     from gc_moe.runtime.gc_moe import get_context
 
-    layer, rows = 77, 128
+    layer, rows = 77, len(s.rows)
     buf = s.buf
     routed, shared = s.bank[layer]
     meta, original_state = s.maps[layer][2:]
@@ -56,11 +56,14 @@ def replay_layer(s, *, count_first=False):
     scales = buf.shared_l1_acts_sf.index_select(0, s.shared_rows)
     outputs, counts, states, hashes = [], [], [], []
     switch = "GC_MOE_SM100_COUNT_FIRST" if count_first else "GC_MOE_SM100_SHARED_PREFETCH"
-    if os.environ.get(switch) != "1":
+    if port:
+        switch = "GC_MOE_SM100_ECO_PORT"
+    active_value = port or "1"
+    if os.environ.get(switch) != active_value:
         raise ValueError(f"formal ECO8 did not enable {switch}")
     try:
         for enabled in (False, False, True):
-            os.environ[switch] = str(int(enabled))
+            os.environ[switch] = active_value if enabled else "0"
             for x, initial in zip(inputs, frozen):
                 x.copy_(initial)
             buf.shared_l1_acts_sf.index_copy_(0, s.shared_rows, scales)
@@ -71,7 +74,11 @@ def replay_layer(s, *, count_first=False):
             prepare_role_binaries(config, y, *routed, buf, context=context, **opts)
             dist.barrier(group=s.group)
             fp8_fp4_gc_moe(y, *routed, buf, shared_recipe=(1, 128, 128), **opts)
-            active, cubin = context.last_count_first if count_first else context.last_compute_prefetch
+            if port:
+                active = context.last_fused_dispatch if port == "dispatch" else context.last_eager_combine
+                cubin = context.last_port_cubins[0 if port == "dispatch" else 1]
+            else:
+                active, cubin = context.last_count_first if count_first else context.last_compute_prefetch
             if active != enabled:
                 raise ValueError(f"A/A/B selected the wrong variant for {switch}")
             hashes.append(hashlib.sha256(cubin).hexdigest())
@@ -81,7 +88,7 @@ def replay_layer(s, *, count_first=False):
             torch.cuda.synchronize()
             dist.barrier(group=s.group)
     finally:
-        os.environ[switch] = "1"
+        os.environ[switch] = active_value
     ref = outputs[0].view(torch.int16)
     return dict(rank=s.rank, layer=layer, elements=y.numel(), cubins=hashes,
                 routes_match=routes_match, nonfinite=[int((~torch.isfinite(x)).sum().item()) for x in outputs],
@@ -90,12 +97,12 @@ def replay_layer(s, *, count_first=False):
                 plan_state_match=all(torch.equal(states[0], v) for v in states[1:]))
 
 
-def check_outputs(checks):
+def check_outputs(checks, rows=128):
     if sorted(r["rank"] for r in checks) != list(range(8)):
         raise ValueError("missing A/A/B ranks")
     for row in checks:
         a, repeat, b = row["cubins"]
-        if (a != repeat or a == b or row["layer"] != 77 or row["elements"] != 128*6144
+        if (a != repeat or a == b or row["layer"] != 77 or row["elements"] != rows*6144
                 or row["nonfinite"] != [0, 0, 0] or row["output_diff"] != [0, 0]
                 or not row["routes_match"] or not row["counts_match"] or not row["plan_state_match"]):
             raise ValueError(f"layer 77 control/candidate mismatch: {row}")

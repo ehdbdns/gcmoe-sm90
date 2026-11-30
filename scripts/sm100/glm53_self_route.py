@@ -132,6 +132,35 @@ def report(root):
     (root / "self-route-comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
 
 
+def port_report(root, measured):
+    """Compare each independent change to the archived trace2 ECO8 run."""
+    base = read_json(ARCHIVE / "pair-phases.json")["eco8"]
+    phases = read_json(root / "pair-phases.json")
+    coverage = read_json(root / "sampled-pulls.json")
+    keys = ("moe_us", "slow_rank_dispatch_to_first_pull_us", "slow_rank_to_routed_us",
+            "slow_rank_routed_us", "slow_rank_tail_us", "peak_routed_us", "plan_rank_mean_us")
+    data = {"baseline": ARCHIVE.name, "baseline_us": base["moe_us"], "arms": {}}
+    for arm in measured:
+        for layer in LAYERS:
+            if coverage[arm][str(layer)] != 4096:
+                raise ValueError(f"missing sampled routes in {arm}, layer {layer}")
+            name = f"step0002-layer{layer:02}.ranks.json"
+            ref = read_json(ARCHIVE / "eco8/perfetto" / name)
+            obs = read_json(root / arm / "perfetto" / name)
+            np.testing.assert_array_equal([r["slot_counts"] for r in obs],
+                                          [r["slot_counts"] for r in ref])
+        now = phases[arm]
+        windows = np.array(now["moe_us_by_50_steps"]) - base["moe_us_by_50_steps"]
+        if windows.shape != (20,) or not np.all(np.isfinite(windows)):
+            raise ValueError(f"incomplete timing windows in {arm}")
+        data["arms"][arm] = {
+            "moe_us": now["moe_us"], "delta_us": {k: now[k] - base[k] for k in keys},
+            "delta_pct": 100 * (now["moe_us"] / base["moe_us"] - 1),
+            "faster_windows": int((windows < 0).sum()), "window_delta_us": windows.tolist(),
+        }
+    (root / "ports-comparison.json").write_text(json.dumps(data, indent=2) + "\n")
+
+
 def canonical_report(root):
     arms = ("eco8", "eco8_canonical")
     phases = read_json(root / "pair-phases.json")

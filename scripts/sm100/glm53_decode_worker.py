@@ -60,7 +60,7 @@ def eco_meta(placement):
     from gc_moe.eco.meta_sm100 import build_eco_meta_sm100
     if LABEL == "eco8_canonical":
         return build_eco_meta_sm100(placement, 8, 256, canonical_scan=True)
-    return build_eco_meta_sm100(placement, 8, 256)
+    return build_eco_meta_sm100(placement, 8, 256, combine_masks=LABEL == "eco8_combine")
 
 
 class Decode:
@@ -358,6 +358,8 @@ class GlmWorker:
             "dispatch_sms": ctx.dispatch_sms,
             "compute_sms": ctx.compute_sms,
             "roles": ctx.ep8_roles,
+            **({"eager_combine": ctx.last_eager_combine, "fused_dispatch": ctx.last_fused_dispatch}
+               if os.getenv("GLM_PORT_PAIR") else {}),
             **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
             **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH or (FAST_GRID and ARM == "eco") else {}),
             **({"self_route_active": getattr(ctx, "last_self_route", False)} if os.getenv("GLM_SELF_ROUTE_REFERENCE") else {}),
@@ -482,7 +484,7 @@ class GlmWorker:
 
     def glm_check_shared_prefetch(self):
         from glm53_shared_prefetch import replay_layer
-        return replay_layer(STATE, count_first=COUNT_FIRST)
+        return replay_layer(STATE, count_first=COUNT_FIRST, port=os.getenv("GC_MOE_SM100_ECO_PORT"))
 
     def glm_check_start(self):
         from glm53_ordered_start import check_order

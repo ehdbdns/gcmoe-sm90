@@ -73,7 +73,9 @@ if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   apply_gc_patch "$root/eco-upstream" shared_prefetch
   apply_gc_patch "$root/eco-upstream" grid_prefetch
-  if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
+  if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
+    apply_gc_patch "$root/eco-upstream" isolated_ports
+  elif [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
     cp -R "$root/eco-upstream" "$root/canonical-upstream"
     apply_gc_patch "$root/canonical-upstream" self_route
     apply_gc_patch "$root/canonical-upstream" canonical_scan
@@ -234,6 +236,7 @@ arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
 if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
   arms=(eco8)
+  if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then arms=(eco8_combine eco8_fused_plan); fi
   if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then arms+=(eco8_canonical); fi
   "$py" scripts/sm100/glm53_self_route.py stage "$root" "$GLM_SELF_ROUTE_REFERENCE"
   if [[ -n ${GLM_CANONICAL_CONTROL:-} ]]; then
@@ -404,6 +407,14 @@ WARM
     export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
     if [[ $arm == eco8 || $arm == eco8_canonical ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
   fi
+  if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
+    case "$arm" in
+      eco8_combine) export GC_MOE_SM100_ECO_PORT=combine ;;
+      eco8_fused_plan) export GC_MOE_SM100_ECO_PORT=dispatch ;;
+      *) exit 2 ;;
+    esac
+    export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1
+  fi
   if [[ $raw == 1 ]]; then
     [[ $arm == eco8 ]]
     arm_upstream="$root/upstream"
@@ -486,7 +497,7 @@ if [[ $raw == 1 ]]; then
   exit 0
 fi
 if [[ $performance_pair == 1 ]]; then
-  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && $cohort_rc != 0 && ! -s "$root/canonical-control.json" ]]; then
+  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && ${GLM_PORT_PAIR:-0} != 1 && $cohort_rc != 0 && ! -s "$root/canonical-control.json" ]]; then
     exit "$cohort_rc"
   fi
   "$py" scripts/sm100/glm53_matrix.py report "$root"

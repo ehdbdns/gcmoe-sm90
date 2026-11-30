@@ -5,7 +5,7 @@ from .meta_sm90 import COPIES_WORDS_PER_EXPERT, K_EMPTY, build_eco_meta, reorder
 from .unit_ref import unit_section
 
 
-def build_eco_meta_sm100(phy, num_ranks, num_logical, *, canonical_scan=False):
+def build_eco_meta_sm100(phy, num_ranks, num_logical, *, canonical_scan=False, combine_masks=False):
     core = build_eco_meta(phy, num_ranks, num_logical)
     ordered, _ = reorder_single_copy_first(phy, num_ranks)
     if not np.array_equal(ordered, phy):
@@ -27,4 +27,16 @@ def build_eco_meta_sm100(phy, num_ranks, num_logical, *, canonical_scan=False):
         sections.append(owners.view(np.int32))
         start += num_logical // 2
     core[15] = start
-    return np.concatenate([*sections, unit_section(phy, num_ranks, num_logical)])
+    unit = unit_section(phy, num_ranks, num_logical)
+    sections.append(unit)
+    if combine_masks:
+        # Append to preserve every existing planner-table offset. A repeated
+        # physical copy on the same rank contributes the same writer bit.
+        if num_ranks > 32:
+            raise ValueError("combine masks support up to 32 ranks")
+        core[14] = start + len(unit)
+        masks = np.zeros(num_logical, dtype=np.uint32)
+        bits = np.left_shift(np.uint32(1), np.arange(num_ranks, dtype=np.uint32))
+        np.bitwise_or.at(masks, ordered, np.repeat(bits, len(ordered) // num_ranks))
+        sections.append(masks.view(np.int32))
+    return np.concatenate(sections)
