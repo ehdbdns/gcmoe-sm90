@@ -11,7 +11,7 @@ else
   git rev-parse HEAD > "$root/revision"
 fi
 base=${GLM_RUNTIME_PYTHON:-/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/bin/python}
-export GLM_MODEL=/mnt/hf3fs/3fs/models/GLM-5.3-FP4Moe-FP8ue8m0
+export GLM_MODEL=${GLM_MODEL:-/mnt/hf3fs/3fs/models/GLM-5.3-FP4Moe-FP8ue8m0}
 mask=${CUDA_VISIBLE_DEVICES-${SM100_GPU_UUIDS-}}
 if [[ ${CUDA_VISIBLE_DEVICES+x} && -z $mask ]]; then echo "empty allocation mask" >&2; exit 2; fi
 export CUDA_VISIBLE_DEVICES=''

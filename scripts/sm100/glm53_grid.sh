@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run three isolated EP8 cohorts. Restarting this wrapper never repeats an archived GPU run.
+# Run the selected EP8 cohorts. Restarting this wrapper never repeats an archived GPU run.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 grid=$(realpath -e "${1:?pass the persistent grid directory}")
@@ -8,7 +8,11 @@ export GLM_GRID_ROOT="$grid"
 exec 7>"$grid/grid.lock"
 flock -n 7 || { echo "This grid is already being executed."; exit 75; }
 sizes=(32 64 128)
-if [[ $native32 == --fast-grid ]]; then sizes=(64 128 256); fi
+case "$native32" in
+  --bs64-only) sizes=(64) ;;
+  --fast-grid) sizes=(64 128 256) ;;
+  --*) echo "Unknown grid mode: $native32" >&2; exit 2 ;;
+esac
 status=0
 for b in "${sizes[@]}"; do
   index="$grid/job-$b"
@@ -32,7 +36,11 @@ for b in "${sizes[@]}"; do
     status=1
     continue
   else
-    if [[ $native32 == --fast-grid ]]; then
+    if [[ $native32 == --bs64-only ]]; then
+      export GLM_MODEL=${GLM_MODEL:-/mnt/hf3fs/3fs/models/GLM-5.3-FP4Moe-FP8ue8m0}
+      CUDA_VISIBLE_DEVICES='' python3 "$repo/scripts/sm100/glm53_wait_model.py" "$GLM_MODEL"
+    fi
+    if [[ $native32 == --fast-grid || $native32 == --bs64-only ]]; then
       if ! bash "$repo/scripts/sm100/glm53_execute.sh" "$job" --fast-grid "$b"; then
         if [[ -s $dest/receipt.json && ! -s $job/published-sha ]]; then
           if python3 "$repo/scripts/sm100/glm53_publish.py" "$dest" > "$job/publish-url.tmp"; then
