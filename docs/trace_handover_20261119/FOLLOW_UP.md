@@ -1,4 +1,8 @@
-# 当前 SM90 任务 · H20 静态副本表
+# 当前 SM90 任务 · H20 ECO8 self-route
+
+每卡 64 条独立流，两臂均使用静态副本表。回执写入 `REPLY_SM90_H20_SELF_ROUTE_PAIR.md`。[执行任务书](../trace_executor_20261119/SM90_H20_SELF_ROUTE_PAIR.md)
+
+# 已完成 · H20 静态副本表
 
 每卡 64 条独立流、ECO8，依次测扫描与静态索引。回执写入 `REPLY_SM90_H20_STATIC_REPLICA_PAIR.md`。[两臂任务书](../trace_executor_20261119/SM90_H20_STATIC_REPLICA_PAIR.md)
 
