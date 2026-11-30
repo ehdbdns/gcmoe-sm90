@@ -1,5 +1,7 @@
 # SM100 执行任务 · GLM-5.3 EP8 · BS64/rank · ECO8 self-route 单臂
 
+本轮已回执。当前 SM100 任务是同批重跑历史最快 ECO8 和主副本索引版两臂。[两臂任务书](./SM100_GLM53_BS64_CANONICAL_PAIR.md)
+
 只新测一臂。用下方启动块运行 ECO8 self-route，直接与已完成的同批量最快 ECO8 比较。基准提交 `7459b68` 的完整 MoE 是 **145.84668544 µs/层**，最慢 rank 从 dispatch 入场到首个 pull 是 **15.394545 µs**，从图起点到首个 routed MMA 是 **22.288823 µs**。历史原生和 EPLB1 已有结果。[历史主表](./glm53_formal_results/formal.b64-fjrShEpV/main.csv) · [历史分阶段数据](./glm53_formal_results/formal.b64-fjrShEpV/pair-phases.json)
 
 ## 改动和观测目标
