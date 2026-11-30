@@ -41,7 +41,7 @@ def host_metadata(row, unit_section):
 class UpstreamTelemetry:
     def __init__(self, buf, slots):
         import torch
-        from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS, ECO_TRACE_RING_FIELDS
+        from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS, ECO_TRACE_RING_FIELDS, SIGNAL_OFFSETS, MAX_EXPERTS
 
         offset = (buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_trace_ring"]) // 4
         ring = buf.buffer.view(torch.int32).flatten()[offset:offset+64*ECO_TRACE_RING_FIELDS]
@@ -51,6 +51,17 @@ class UpstreamTelemetry:
         self.ticks = torch.empty((1001, 75, 4), device="cuda", dtype=torch.int32)
         self.summary = os.getenv("GLM_FIVE_SUMMARY") == "1"
         if self.summary:
+            # Role 3 reads quota bank (role3_epoch - 1) & 1 for this launch.
+            # The graph copies the local planned row before the next layer reuses the workspace.
+            physical = slots * 8
+            if 2 * physical > MAX_EXPERTS:
+                raise ValueError("five-arm Hydro needs two complete quota banks")
+            words = buf.buffer.view(torch.int32).flatten()
+            start = (buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_quota"]) // 4
+            self.quota_banks = words[start:start + 2 * physical].view(2, 8, slots)[:, buf.rank_idx]
+            epoch = SIGNAL_OFFSETS["role3_epoch"] // 4
+            self.role3_epoch = words[epoch:epoch + 1]
+            self.planned = torch.empty_like(self.counts)
             self.routed = torch.empty((1001, 75, 2), device="cuda", dtype=torch.int32)
         self.lean = []
         self.calls = {}
@@ -115,6 +126,9 @@ class UpstreamTelemetry:
         marks = torch.stack((self.rows[2, 0], self.rows[1, 0], self.rows[0, 0], self.rows[1, 11]))
         self.ticks[:, layer].index_copy_(0, idx, marks.unsqueeze(0))
         if self.summary:
+            active_bank = (self.role3_epoch.long() - 1).bitwise_and(1)
+            quota = self.quota_banks.index_select(0, active_bank)
+            self.planned[:, layer].index_copy_(0, idx, quota)
             routed = self.rows[1, 34:36]
             self.routed[:, layer].index_copy_(0, idx, routed.unsqueeze(0))
         self.counts[:, layer].index_copy_(0, idx, self.stats.unsqueeze(0))
@@ -141,6 +155,7 @@ class UpstreamTelemetry:
     def archive(self, folder, rank):
         if self.summary:
             np.savez(folder / f"measure-rank{rank}.npz", counts=self.counts[:-1].cpu().numpy(),
+                     quotas=self.planned[:-1].cpu().numpy(),
                      ticks=self.ticks[:-1].cpu().numpy(), routed_ticks=self.routed[:-1].cpu().numpy())
             return
         np.savez_compressed(folder / f"upstream-rank{rank}.npz", counts=self.counts[:-1].cpu().numpy(),

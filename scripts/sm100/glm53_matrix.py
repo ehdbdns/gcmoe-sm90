@@ -649,7 +649,10 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 if len(prices) != 1:
                     raise ValueError("inconsistent upstream cost coefficients")
                 _, wb, wa, *_ = prices.pop()
-                score = t + wb * m + wa * a
+                quotas = np.stack([load(root, arm, "measure", r, "quotas") for r in range(8)], axis=2)
+                if not np.array_equal(quotas, counts):
+                    raise ValueError("Hydro plan quotas differ from the received slot counts")
+                score = quotas.sum(-1) + wb * ((quotas + bm - 1) // bm).sum(-1) + wa * (quotas > 0).sum(-1)
                 row.update(wb=wb, wa=wa)
             else:
                 score = clocks[:, :, :, 19]
