@@ -134,6 +134,14 @@ def tile_s2g_2d(desc_gmem: cute.Pointer, src_smem: cute.Pointer,
 
 
 @dsl_user_op
+def tma_global_read_fence(*, loc=None, ip=None) -> None:
+    """Order acquired global writes before reading their values through the async proxy."""
+    llvm.inline_asm(None, [], 'fence.proxy.async.global;', '~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc, ip=ip)
+
+
+@dsl_user_op
 def tma_store_fence(*, loc=None, ip=None) -> None:
     """Publish completed STSM/shared stores to the async TMA proxy.
 

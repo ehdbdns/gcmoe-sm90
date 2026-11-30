@@ -200,6 +200,18 @@ def static_replica_index(meta, layers, experts, physical, ranks):
     return index
 
 
+def combine_writer_masks(meta, layers, experts, physical, ranks):
+    """Bit r marks an active copy on rank r in the installed layer's EcoMeta."""
+    rows = np.asarray(meta, dtype=np.int32).reshape(layers, 16 + 16 * experts + physical + ranks)
+    masks = np.zeros((layers, experts), dtype=np.int32)
+    for layer, row in enumerate(rows):
+        copies = row[16:16 + experts * 16].view(np.uint16).reshape(experts, 32)
+        expert, ordinal = np.nonzero(copies < K_EMPTY)
+        owners = copies[expert, ordinal].astype(np.int32) // (physical // ranks)
+        np.bitwise_or.at(masks[layer], expert, 1 << owners)
+    return masks
+
+
 def install_prepared_meta(buf, meta):
     import torch
     with torch.inference_mode():
@@ -207,6 +219,10 @@ def install_prepared_meta(buf, meta):
             layout = buf.layout
             index = static_replica_index(meta, layout.n_layers, layout.experts, layout.physical, layout.ranks)
             buf.eco_replica_index.copy_(torch.as_tensor(index, device=buf.eco_meta.device))
+        if buf.layout.eager_combine:
+            layout = buf.layout
+            masks = combine_writer_masks(meta, layout.n_layers, layout.experts, layout.physical, layout.ranks)
+            buf.combine_writer_mask.copy_(torch.as_tensor(masks, device=buf.eco_meta.device))
         buf.eco_meta.copy_(torch.as_tensor(meta, dtype=torch.int32, device=buf.eco_meta.device))
         # The old state's quotas name physical slots in the previous placement.
         buf.eco_state.zero_()

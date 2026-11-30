@@ -1,4 +1,5 @@
 """Read existing SM90 device rings for native, independently generated decode."""
+import json
 import os
 from pathlib import Path
 
@@ -119,6 +120,8 @@ def register_live_rpc(worker, get_buffer):
             # Force both post-window diagnostic replays to consume step 1000's bank.
             buf.replica_pair.cursor.fill_(buf.replica_pair.calls - buf.layout.n_layers)
             buf.replica_pair.replay.fill_(True)
+        if buf.layout.eager_combine:
+            buf.combine_audit.zero_()
         buf.sample_count.zero_()
         buf.sample_roles[:, 0].fill_(torch.iinfo(torch.int64).max)
         buf.sample_roles[:, 1].zero_()
@@ -154,6 +157,13 @@ def register_live_rpc(worker, get_buffer):
         if int(buf.pull_tl.view(256, -1)[epoch % 256, 0].item()) != epoch:
             raise ValueError("sample slot counts belong to a different epoch")
         extra = {}
+        if buf.layout.eager_combine:
+            checked, different, nonfinite = buf.combine_audit.cpu().tolist()
+            audit = dict(rank=buf.rank_idx, layer=buf.layout.n_layers - 1,
+                         checked=checked, different=different, nonfinite=nonfinite)
+            (Path(directory) / f"combine-audit-r{buf.rank_idx}.json").write_text(json.dumps(audit))
+            if [checked, different, nonfinite] != [int(os.environ["GC_MOE_SOURCE_BATCH"]) * buf.layout.hidden, 0, 0]:
+                raise ValueError(f"combine output differs from ordered BF16 reference: {audit}")
         if buf.layout.first_pull_sample:
             extra["graph_start_ns"] = int(buf.long_clocks[epoch % len(buf.long_clocks), 0].item())
         if sample_index_pair:
@@ -174,6 +184,8 @@ def register_live_rpc(worker, get_buffer):
         if os.getenv("SM90_LIVE_24") == "1":
             out["launch_order"] = list(out["geometry"])
         if hasattr(buf, "replica_pair"):
+            if buf.layout.eager_combine:
+                out["eager_combine"] = True
             out["static_replicas"] = buf.layout.static_replicas
             if sample_index_pair:
                 out["self_route"] = buf.layout.self_route

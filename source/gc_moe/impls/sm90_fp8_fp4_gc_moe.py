@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, Float32, Int32, Int64, Uint8, Uint32, Uint64
+from cutlass import Boolean, Float32, Int32, Int64, Uint8, Uint16, Uint32, Uint64
 
 from ..eco import h20_valid_cost
 from ..common.math import (
-    abs_f32, bits_float, f32x2_to_e4m3x2_bits, round_bf16_f32,
+    abs_f32, bits_float, f32_to_bf16_bits, f32x2_to_e4m3x2_bits, round_bf16_f32,
     ue8m0_fp8_inv, ue8m0_fp8_scale_exp,
 )
 from ..mma.sm90 import (
@@ -27,7 +27,7 @@ from ..ptx.ld_st import (
 )
 from ..ptx.tma import (
     bulk_g2s_1d, bulk_s2g_1d, copy_arrive, copy_async_4, copy_async_16,
-    copy_commit, copy_wait, tma_store_fence,
+    copy_commit, copy_wait, tma_global_read_fence, tma_store_fence,
 )
 from ..ptx.utils import (
     fence_gpu, fence_sys, sync_loader, sync_math, sync_tile,
@@ -144,6 +144,8 @@ class SM90GCMoERoleKernel:
             self.sr_bar_offset = (self.sr_table_bytes + 4 * (
                 self.eco_logical + self.local * (1 + self.sr_chunks)) + 7) // 8 * 8
             self.sr_bytes = (self.sr_bar_offset + 16 + 127) // 128 * 128
+        self.eager_combine = role == 3 and self.eco and layout.eager_combine
+        self.audit_combine = self.eager_combine and layout.n_layers > 8 and 'combine_audit' in layout.views
         self.dispatch_tables = layout.dispatch_tables and role in (1, 9)
         self.first_pull_sample = layout.first_pull_sample and role == 1
         if self.static_replicas or self.self_route or self.dispatch_tables:
@@ -362,6 +364,9 @@ class SM90GCMoERoleKernel:
             resource_role = 1 if role in (4, 8) else role - 1
             self.grid, self.threads = schedule.grids[resource_role], schedule.threads[resource_role]
             self.smem = schedule.smem[resource_role]
+        if self.eager_combine:
+            # Eight math warps, each with private 512B planes and one mbarrier.
+            self.smem = max(self.smem, 8 * (self.topk + 1) * 512 + 8 * 8)
         if self.self_route and role == 1 and not self.exchange_first and self.smem < self.sr_bytes:
             raise ValueError('self-route scan exceeds dispatch shared storage')
         if role == 1 and self.single_push and self.grid < 2:
@@ -5568,7 +5573,136 @@ class SM90GCMoERoleKernel:
         fence_sys()
 
     @cute.jit
-    def _combine(self, base: Uint64, peers: cute.Pointer, y: cute.Pointer, rank: Uint32, tokens: Uint32):
+    def _combine_direct(self, base, token, col):
+        index = token * Uint32(self.hidden // 8) + col // Uint32(8)
+        total = cute.make_rmem_tensor((8,), Float32)
+        total.fill(Float32(0))
+        for slot in cutlass.range_constexpr(self.topk):
+            expert = cell(base, Uint64(self.off_topk_idx) + Uint64(token * self.topk + slot) * 8, Int64)[0]
+            if expert >= 0:
+                address = base + Uint64(self.off_combine) + (Uint64(token * self.topk + slot) * self.hidden + col) * 2
+                values8 = load_bf16_8(address)
+                for i in cutlass.range_constexpr(8):
+                    total[i] += values8[i]
+        if cutlass.const_expr(self.shared_experts > 0):
+            shared = load_bf16_8(base + Uint64(self.off_shared_y) + Uint64(index) * 16)
+            for i in cutlass.range_constexpr(8):
+                total[i] = round_bf16_f32(total[i]) + shared[i]
+        return tuple(total[i] for i in range(8))
+
+    @cute.jit
+    def _combine_eager(self, base, y, tokens, epoch, block, math_tid, slab):
+        lane, warp = Uint32(math_tid % 32), Uint32(math_tid // 32)
+        planes = slab + warp * Uint32((self.topk + 1) * 512)
+        bar = cute.recast_ptr(slab + Uint32(8 * (self.topk + 1) * 512), dtype=Uint64) + warp
+        if lane == 0:
+            cute.arch.mbarrier_init(bar, 1)
+        cute.arch.mbarrier_init_fence()
+        cute.arch.sync_warp()
+        phase, ready = Uint32(0), Uint32(0)
+        layer = Uint32(0)
+        if cutlass.const_expr(self.eco_per_layer):
+            layer = (epoch + Uint32(self.n_layers - 1)) % Uint32(self.n_layers)
+        writers = self._field(base, 'combine_writer_mask', Uint32) + layer * Uint32(self.eco_logical)
+        flags = self._field(base, 'compute_ready', Uint32)
+        exercise_split = Boolean(False)
+        if cutlass.const_expr(self.audit_combine):
+            sampled = self._field(base, 'sample_epoch', Uint32)[0]
+            exercise_split = sampled != Uint32(0) and epoch == sampled + Uint32(self.n_layers - 1 - 8)
+        for group in cutlass.range(Uint32(block) * Uint32(8) + warp,
+                                   tokens * Uint32(self.hidden // 256), self.grid * 8):
+            token = Uint32(group) // Uint32(self.hidden // 256)
+            col = Uint32(group) % Uint32(self.hidden // 256) * Uint32(256)
+            # In the untimed audit, issue shared first on the first group
+            # even if every peer happens to be ready. The second batch must
+            # still acquire every possible writer before reading routed data.
+            if ready != Uint32(255) and not exercise_split:
+                observed = False
+                if lane < Uint32(8):
+                    observed = ld_acquire_sys_u32(flags + lane) == epoch
+                ready |= Uint32(cute.arch.vote_ballot_sync(observed))
+                cute.arch.sync_warp()
+            exercise_split = Boolean(False)
+            dest = Uint64(y.toint()) + (Uint64(token) * self.hidden + col + lane * 8) * 2
+            if ready == Uint32(255):
+                store_bf16_8(dest, self._combine_direct(base, token, col + lane * Uint32(8)))
+            else:
+                mask, valid = Uint32(0), lane == Uint32(self.topk)
+                if lane < Uint32(self.topk):
+                    expert = cell(base, Uint64(self.off_topk_idx) + Uint64(token * self.topk + lane) * 8, Int64)[0]
+                    valid = expert >= Int64(0)
+                    if valid:
+                        mask = Uint32(255)
+                        if expert < Int64(self.eco_logical):
+                            mask = Uint32(writers[Uint32(expert)])
+                            # A zero-initialized mask is conservative before metadata installation.
+                            if mask == Uint32(0):
+                                mask = Uint32(255)
+                need = Uint32(cute.arch.warp_redux_sync(mask, 'or'))
+                slots = Uint32(cute.arch.vote_ballot_sync(valid))
+                first = Uint32(cute.arch.vote_ballot_sync(valid and (mask & ~ready) == Uint32(0)))
+                if lane == Uint32(0):
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar, Uint32(cute.arch.popc(slots)) * Uint32(512))
+                for batch in cutlass.range_constexpr(2):
+                    issue = first
+                    if cutlass.const_expr(batch == 1):
+                        while (need & ~ready) != Uint32(0):
+                            observed = False
+                            if lane < Uint32(8):
+                                observed = ld_acquire_sys_u32(flags + lane) == epoch
+                            ready |= Uint32(cute.arch.vote_ballot_sync(observed))
+                        issue = slots & ~first
+                    cute.arch.sync_warp()
+                    if lane == Uint32(0) and issue != Uint32(0):
+                        tma_global_read_fence()
+                        for slot in cutlass.range_constexpr(self.topk + 1):
+                            if (issue & Uint32(1 << slot)) != Uint32(0):
+                                if cutlass.const_expr(slot == self.topk):
+                                    address = base + Uint64(self.off_shared_y) + (Uint64(token) * self.hidden + col) * 2
+                                else:
+                                    address = base + Uint64(self.off_combine) + ((Uint64(token) * self.topk + slot) * self.hidden + col) * 2
+                                bulk_g2s_1d(planes + slot * 512, cute.make_ptr(Uint8, address, cute.AddressSpace.gmem, assumed_align=16), Uint32(512), bar)
+                cute.arch.sync_warp()
+                cute.arch.mbarrier_wait(bar, phase)
+                phase ^= Uint32(1)
+                total = cute.make_rmem_tensor((8,), Float32)
+                total.fill(Float32(0))
+                for slot in cutlass.range_constexpr(self.topk + 1):
+                    if (slots & Uint32(1 << slot)) != Uint32(0):
+                        words = load_shared_u32x4(cute.recast_ptr(planes + slot * 512 + lane * 16, dtype=Uint32))
+                        for j in cutlass.range_constexpr(8):
+                            word = Uint32(words[j // 2])
+                            val = bits_float(word & Uint32(0xffff0000) if j % 2 else word << Uint32(16))
+                            if cutlass.const_expr(slot == self.topk):
+                                total[j] = round_bf16_f32(total[j]) + val
+                            else:
+                                total[j] += val
+                store_bf16_8(dest, tuple(total[j] for j in range(8)))
+                cute.arch.sync_warp()
+
+    @cute.jit
+    def _combine_check(self, base, y, tokens, epoch, block, math_tid):
+        if math_tid < self.ranks:
+            wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
+        fence_gpu()
+        sync_math()
+        checked, different, nonfinite = Uint32(0), Uint32(0), Uint32(0)
+        for index in cutlass.range(block * 256 + math_tid, tokens * (self.hidden // 8), self.grid * 256):
+            token, col = index // (self.hidden // 8), (index % (self.hidden // 8)) * 8
+            ref = self._combine_direct(base, token, col)
+            for j in cutlass.range_constexpr(8):
+                actual = cute.recast_ptr(y, dtype=Uint16)[index * 8 + j]
+                different += Uint32(actual != f32_to_bf16_bits(ref[j]))
+                nonfinite += Uint32((Uint32(actual) & Uint32(0x7f80)) == Uint32(0x7f80))
+            checked += Uint32(8)
+        audit = self._field(base, 'combine_audit', Uint32)
+        for j, value in ((0, checked), (1, different), (2, nonfinite)):
+            count = cute.arch.warp_redux_sync(value, 'add')
+            if math_tid % 32 == 0:
+                atom_add_u32(audit + j, count)
+
+    @cute.jit
+    def _combine(self, base: Uint64, peers: cute.Pointer, y: cute.Pointer, rank: Uint32, tokens: Uint32, slab=None):
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         head = self._field(base, 'header', Uint32)
@@ -5660,6 +5794,19 @@ class SM90GCMoERoleKernel:
                 for block_m in cutlass.range(block * 128 + tid, (self.capacity + 7) // 8, self.grid * 128):
                     out = cell(base, Uint64(self.off_shared_l1_done) + Uint64(block_m) * 4, Uint32)
                     out[0] = Uint32(0)
+            if cutlass.const_expr(self.eager_combine):
+                if block == 0:
+                    if cutlass.const_expr(self.ready_clocks):
+                        if tid == 0:
+                            retirement = self._ready_row(base, epoch)
+                            retirement[1] = read_globaltimer()
+                    if tid < self.ranks:
+                        wait_epoch(self._field(base, 'compute_ready', Uint32) + tid, epoch, True)
+                    sync_loader()
+                    if cutlass.const_expr(self.ready_clocks):
+                        if tid == 0:
+                            retirement = self._ready_row(base, epoch)
+                            retirement[2] = read_globaltimer()
             # Retain peer-readable send_count/source_index through this call.
             # The all-peer compute_ready rendezvous below retires their old readers
             # before any rank may begin its next dispatch initialization.
@@ -5679,33 +5826,30 @@ class SM90GCMoERoleKernel:
             sync_loader()
         else:
             math_tid = tid - 128
-            if cutlass.const_expr(self.ready_clocks):
-                if block == 0 and math_tid == 0:
-                    ready_record = self._ready_row(base, epoch)
-                    ready_record[1] = read_globaltimer()
-            if math_tid < self.ranks:
-                wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
-            sync_math()
-            if cutlass.const_expr(self.ready_clocks):
-                if block == 0 and math_tid == 0:
-                    ready_record = self._ready_row(base, epoch)
-                    ready_record[2] = read_globaltimer()
-            for index in cutlass.range(block * 256 + math_tid, tokens * (self.hidden // 8), self.grid * 256):
-                token, col = index // (self.hidden // 8), (index % (self.hidden // 8)) * 8
-                total = cute.make_rmem_tensor((8,), Float32)
-                total.fill(Float32(0))
-                for slot in cutlass.range_constexpr(self.topk):
-                    expert = cell(base, Uint64(self.off_topk_idx) + Uint64(token * self.topk + slot) * 8, Int64)[0]
-                    if expert >= 0:
-                        address = base + Uint64(self.off_combine) + (Uint64(token * self.topk + slot) * self.hidden + col) * 2
-                        values8 = load_bf16_8(address)
-                        for i in cutlass.range_constexpr(8):
-                            total[i] += values8[i]
-                if cutlass.const_expr(self.shared_experts > 0):
-                    shared = load_bf16_8(base + Uint64(self.off_shared_y) + Uint64(index) * 16)
-                    for i in cutlass.range_constexpr(8):
-                        total[i] = round_bf16_f32(total[i]) + shared[i]
-                store_bf16_8(Uint64(y.toint()) + Uint64(index) * 16, tuple(total[i] for i in range(8)))
+            if cutlass.const_expr(self.eager_combine):
+                self._combine_eager(base, y, tokens, epoch, block, math_tid, slab)
+                if cutlass.const_expr(self.audit_combine):
+                    sampled = self._field(base, 'sample_epoch', Uint32)[0]
+                    # The post-window replay profiles layer 8. Verify the final
+                    # layer separately, while its exact routed/shared inputs live.
+                    if sampled != Uint32(0) and epoch == sampled + Uint32(self.n_layers - 1 - 8):
+                        self._combine_check(base, y, tokens, epoch, block, math_tid)
+            else:
+                if cutlass.const_expr(self.ready_clocks):
+                    if block == 0 and math_tid == 0:
+                        ready_record = self._ready_row(base, epoch)
+                        ready_record[1] = read_globaltimer()
+                if math_tid < self.ranks:
+                    wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
+                sync_math()
+                if cutlass.const_expr(self.ready_clocks):
+                    if block == 0 and math_tid == 0:
+                        ready_record = self._ready_row(base, epoch)
+                        ready_record[2] = read_globaltimer()
+                for index in cutlass.range(block * 256 + math_tid, tokens * (self.hidden // 8), self.grid * 256):
+                    token, col = index // (self.hidden // 8), (index % (self.hidden // 8)) * 8
+                    values = self._combine_direct(base, token, col)
+                    store_bf16_8(Uint64(y.toint()) + Uint64(index) * 16, values)
             fence_sys()
             sync_math()
             if math_tid == 0:
@@ -5833,7 +5977,12 @@ class SM90GCMoERoleKernel:
             slab = cute.recast_ptr(alloc.allocate(self.eco_smem, 1024), dtype=Uint8)
             self._eco_plan(base, peers, rank, tokens, slab)
         else:
-            self._combine(base, peers, y, rank, tokens)
+            if cutlass.const_expr(self.eager_combine):
+                alloc = cutlass.utils.SmemAllocator()
+                slab = cute.recast_ptr(alloc.allocate(self.smem, 128), dtype=Uint8)
+                self._combine(base, peers, y, rank, tokens, slab)
+            else:
+                self._combine(base, peers, y, rank, tokens)
             if cutlass.const_expr(self.long_cost):
                 if cute.arch.thread_idx()[0] == 0:
                     red_global_max_u64(self._long_row(base, call_epoch) + 3, read_globaltimer())

@@ -46,7 +46,16 @@ def test_index():
     assert off != on and "eco_replica_index" not in off.views
     assert all(on.views[k] == v for k, v in off.views.items())
     assert on.views["eco_replica_index"].offset >= off.nbytes
-    buf = SimpleNamespace(layout=on, physical=physical,
+    with patch.dict(os.environ, GC_MOE_LAYERS="2", GC_MOE_ECO_PER_LAYER="1", GC_MOE_SM90_EAGER_COMBINE="0"):
+        common = (*args[:6], 1, *args[7:])
+        standard = SM90GCBufferLayout(*common)
+        with patch.dict(os.environ, GC_MOE_SM90_EAGER_COMBINE="1"):
+            candidate = SM90GCBufferLayout(*common)
+        assert candidate.eager_combine and not standard.eager_combine
+        assert all(candidate.views[k] == v for k, v in standard.views.items())
+        assert candidate.views["combine_writer_mask"].shape == (2, experts)
+    buf = SimpleNamespace(layout=candidate, physical=physical,
+        combine_writer_mask=torch.empty((2, experts), dtype=torch.int32),
         eco_meta=torch.empty(on.views["eco_meta"].shape, dtype=torch.int32),
         eco_replica_index=torch.empty(on.views["eco_replica_index"].shape, dtype=torch.int32),
         eco_state=torch.ones((2, 2*physical), dtype=torch.int32))
@@ -54,6 +63,11 @@ def test_index():
         buf.eco_state.fill_(1)
         install_into_buffer(buf, maps, ranks, experts)
         assert not buf.eco_state.any()
+        for ids, masks in zip(maps, buf.combine_writer_mask.numpy()):
+            owners = ids.reshape(ranks, -1)
+            expected = [sum(1 << rank for rank, local in enumerate(owners) if e in local)
+                        for e in range(experts)]
+            np.testing.assert_array_equal(masks, expected)
         for phy, index in zip(maps, buf.eco_replica_index.numpy()):
             ref = UnitPlanner(phy, ranks, experts, block_m=16, wb=26, wa=1)
             planner = UnitPlanner(phy, ranks, experts, block_m=16, wb=26, wa=1)

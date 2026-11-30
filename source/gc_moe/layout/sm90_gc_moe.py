@@ -50,6 +50,7 @@ class SM90GCBufferLayout:
     static_replicas: bool = field(init=False)
     self_route: bool = field(init=False)
     dispatch_tables: bool = field(init=False)
+    eager_combine: bool = field(init=False)
     first_pull_sample: bool = field(init=False)
     ir_steps: int = field(init=False)
     pull_trace: bool = field(init=False)
@@ -123,6 +124,10 @@ class SM90GCBufferLayout:
                                 or self.single_push or self.split_exchange or self.source_index_pull):
             raise ValueError('dispatch tables require EP8 ECO with static replicas and source-pushed indices')
         object.__setattr__(self, 'dispatch_tables', dispatch_tables)
+        eager_combine = self.eco and os.getenv('GC_MOE_SM90_EAGER_COMBINE') == '1'
+        if eager_combine and (ranks != 8 or topk != 6 or not shared_experts or hidden % 256):
+            raise ValueError('eager combine requires EP8, top-6, shared output and 256-column chunks')
+        object.__setattr__(self, 'eager_combine', eager_combine)
         object.__setattr__(self, 'first_pull_sample', bool(sample_rows and os.getenv('SM90_DISPATCH_TABLE_PAIR') == '1'))
         views = {}
         cursor = 0
@@ -468,6 +473,10 @@ class SM90GCBufferLayout:
             reserve('self_route_counts', (local, ranks), 'int32', 4)
         if self.dispatch_tables:
             reserve('dispatch_counts', (2, local, ranks), 'int32', 4)
+        if self.eager_combine:
+            reserve('combine_writer_mask', (layers, experts), 'int32', 4)
+            if sample_rows:
+                reserve('combine_audit', (3,), 'int32', 4)
         object.__setattr__(self, 'views', MappingProxyType(views))
         object.__setattr__(self, 'nbytes', align(cursor))
 

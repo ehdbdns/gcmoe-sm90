@@ -205,7 +205,7 @@ def _role_specs(config, layout, schedule, has_stats):
                 launch_after = ((4, 2, 0, 1),)
             else:
                 wait_for = (4,)
-        launch = (role, role_schedule.smem[index], role_schedule.threads[index],
+        launch = (role, kernel.smem, role_schedule.threads[index],
                   role_schedule.grids[index], wait_for)
         if launch_after:
             launch += (launch_after,)

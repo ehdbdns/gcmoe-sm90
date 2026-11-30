@@ -11,6 +11,7 @@ rr8_only=0
 replica_pair=0
 self_route_pair=0
 dispatch_table_pair=0
+combine_port=0
 control_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
   sizes=("$3")
@@ -21,6 +22,13 @@ if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 
     arms=(vanilla rr rr8 eco8 eco12)
     if [[ $2 == --rr8-only ]]; then rr8_only=1; arms=(rr8); fi
   fi
+elif [[ $# == 3 && $2 == --combine-port ]]; then
+  sizes=(64)
+  arms=(eco8_eager_combine)
+  history=$(realpath -e "$3")
+  combine_port=1
+  replica_pair=1
+  live24=1
 elif [[ $# == 2 && $2 == --dispatch-table-pair ]]; then
   sizes=(64)
   arms=(eco8_static eco8_dispatch_tables)
@@ -48,7 +56,7 @@ elif [[ $# == 2 && $2 == --second-peak ]]; then
   peak_study=1
   second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --self-route-pair | --dispatch-table-pair | --live24|--live30|--rr8-only BS]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --self-route-pair | --dispatch-table-pair | --combine-port HISTORICAL_STATIC_ARM | --live24|--live30|--rr8-only BS]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
@@ -64,6 +72,7 @@ if (( live24 )); then stamp="live24-shared-dispatch-plan"; fi
 if (( replica_pair )); then stamp="static-replicas-eco8-bs64"; fi
 if (( self_route_pair )); then stamp="self-route-eco8-bs64"; fi
 if (( dispatch_table_pair )); then stamp="dispatch-tables-eco8-bs64"; fi
+if (( combine_port )); then stamp="eager-combine-eco8-bs64"; fi
 if [[ -f $job/mode ]]; then
   [[ $(cat "$job/mode") == "$stamp" ]] || { echo "job belongs to another experiment" >&2; exit 2; }
 elif (( peak_study || live24 )) && [[ -e $job/measurement.sha ]]; then
@@ -102,7 +111,30 @@ export GC_MOE_IR_STEP=0 GC_MOE_LAYERS=40 GC_MOE_NO_PREFETCH=1 GC_MEASURE_LOAD=0
 if (( live24 )); then export SM90_LIVE_24=1 GC_MOE_SM90_SHARED_DISPATCH_PLAN=1; fi
 if (( replica_pair )); then
   export SM90_REPLICA_PAIR=1 SM90_REPLICA_BASE="$job/bs64/${arms[0]}/finished"
-  export SM90_SELF_ROUTE_PAIR=$self_route_pair SM90_DISPATCH_TABLE_PAIR=$dispatch_table_pair
+  export SM90_SELF_ROUTE_PAIR=$self_route_pair SM90_DISPATCH_TABLE_PAIR=$((dispatch_table_pair || combine_port))
+fi
+if (( combine_port )); then
+  public=docs/trace_executor_20261119/sm90_h20_dispatch_tables_pair_results/eco8_static
+  cmp "$public/run.json" "$history/run.json"
+  cmp "$public/row.json" "$history/row.json"
+  require_history() {
+    [[ -s $history/$1 ]] || { echo "historical control missing: $history/$1" >&2; return 1; }
+  }
+  for file in installed-slots.npy sample.json; do require_history "$file"; done
+  for rank in {0..7}; do
+    for phase in stats measure; do
+      require_history "$phase-routes-r$rank.npz"
+      require_history "$phase-route-hashes-r$rank.json"
+    done
+    for file in "last-pulls-r$rank.npz" "sample-r$rank.npz" "s0000-r$rank.npz" "final-plan-r$rank.npz" "plan-stages-r$rank.npy"; do
+      require_history "$file"
+    done
+  done
+  control="$job/bs64/eco8_static"
+  mkdir -p "$control"
+  if [[ ! -e $control/finished ]]; then ln -s "$history" "$control/finished"; fi
+  [[ $(realpath -e "$control/finished") == "$history" ]]
+  export SM90_REPLICA_BASE="$history"
 fi
 py="$GC_ENV/bin/python"
 report="$control_dir/live_grid_report.py"
@@ -111,6 +143,7 @@ exec 9>/home/admin/workspace/aop_lab/app_source/sm90_persist_20261123/h20-eight.
 inventory=$(nvidia-smi --query-gpu=uuid,name --format=csv,noheader)
 awk -F, '$2 !~ /NVIDIA H20/ {bad=1} END {exit (NR != 8 || bad)}' <<< "$inventory"
 printf '%s\n' "$inventory" > "$job/hardware.csv"
+if (( combine_port )); then cmp "$job/hardware.csv" "$public/../hardware.csv"; fi
 if [[ -v CUDA_VISIBLE_DEVICES ]]; then
   mask_count=$(awk -F, '{print NF}' <<< "$CUDA_VISIBLE_DEVICES")
   [[ $mask_count == 8 ]] || { echo 'need an assigned eight-GPU group'; exit 2; }
@@ -155,7 +188,8 @@ for size in "${sizes[@]}"; do
       export SM90_PAIR_REPLAY=0 GC_MOE_SM90_PEAK_MOVE=1 GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7
       if [[ $variant == eco8_scan ]]; then export GC_MOE_SM90_STATIC_REPLICAS=0; fi
       if [[ $variant == eco8_selfroute ]]; then export GC_MOE_SM90_SELF_ROUTE=1; fi
-      if [[ $variant == "${arms[1]}" ]]; then
+      if (( combine_port )); then export GC_MOE_SM90_EAGER_COMBINE=1; fi
+      if (( combine_port )) || [[ $variant == "${arms[1]}" ]]; then
         export SM90_PAIR_REPLAY=1
         test -s "$SM90_REPLICA_BASE/row.json" || { echo "baseline route bank incomplete"; exit 1; }
       fi
@@ -168,7 +202,7 @@ for size in "${sizes[@]}"; do
     if [[ ! -s $dst/run.json ]]; then
       for saved in "$dst"/attempt-*/run.json; do
         [[ -s $saved ]] || continue
-        if (( dispatch_table_pair )) && [[ ! -s $(dirname "$saved")/sample.json ]]; then continue; fi
+        if (( dispatch_table_pair || combine_port )) && [[ ! -s $(dirname "$saved")/sample.json ]]; then continue; fi
         ln -sfn "$(basename "$(dirname "$saved")")" "$dst/finished"
         ln -sfn finished/run.json "$dst/run.json"
         break
@@ -205,7 +239,7 @@ for size in "${sizes[@]}"; do
       echo "$rc" > "$attempt/exit-code.txt"
       if (( rc )); then
         echo "failed: $attempt/runner.log"
-        if (( dispatch_table_pair )) && [[ ! -s $attempt/sample.json ]]; then exit "$rc"; fi
+        if (( dispatch_table_pair || combine_port )) && [[ ! -s $attempt/sample.json ]]; then exit "$rc"; fi
         if [[ ! -s $attempt/run.json ]]; then
           if (( live24 )) && grep -Ei -m1 '(CUDA|torch([.]cuda)?[.]OutOfMemoryError|cudaErrorMemoryAllocation).*out of memory|CUDA_ERROR_OUT_OF_MEMORY|torch([.]cuda)?[.]OutOfMemoryError|cudaErrorMemoryAllocation|no available memory for (the )?cache blocks' "$attempt/runner.log" > "$attempt/oom-match.txt"; then
             cp "$attempt/oom-match.txt" "$dst/oom.txt"
@@ -229,6 +263,7 @@ if (( replica_pair )); then
   args=()
   if (( self_route_pair )); then args+=(--self-route); fi
   if (( dispatch_table_pair )); then args+=(--dispatch-tables); fi
+  if (( combine_port )); then args+=(--combine); fi
   CUDA_VISIBLE_DEVICES="" "$py" "$control_dir/static_replica_report.py" "$job" "${args[@]}"
 elif (( live24 )); then
   receipt_args=()
