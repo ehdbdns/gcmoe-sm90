@@ -49,6 +49,8 @@ class SM90GCBufferLayout:
     eco_max_copies: int = field(init=False)
     static_replicas: bool = field(init=False)
     self_route: bool = field(init=False)
+    dispatch_tables: bool = field(init=False)
+    first_pull_sample: bool = field(init=False)
     ir_steps: int = field(init=False)
     pull_trace: bool = field(init=False)
     release_trace: bool = field(init=False)
@@ -116,6 +118,12 @@ class SM90GCBufferLayout:
                            or self.fixed_route_order or self.single_push or self.split_exchange or self.source_index_pull):
             raise ValueError('H20 self-route requires EP8 top-6 ECO with static replicas and plain index exchange')
         object.__setattr__(self, 'self_route', self_route)
+        dispatch_tables = self.eco and os.getenv('GC_MOE_SM90_DISPATCH_TABLES') == '1'
+        if dispatch_tables and (ranks != 8 or not self.static_replicas or self_route
+                                or self.single_push or self.split_exchange or self.source_index_pull):
+            raise ValueError('dispatch tables require EP8 ECO with static replicas and source-pushed indices')
+        object.__setattr__(self, 'dispatch_tables', dispatch_tables)
+        object.__setattr__(self, 'first_pull_sample', bool(sample_rows and os.getenv('SM90_DISPATCH_TABLE_PAIR') == '1'))
         views = {}
         cursor = 0
         def reserve(name, shape, dtype, itemsize):
@@ -458,6 +466,8 @@ class SM90GCBufferLayout:
             reserve('eco_replica_index', (layers, experts + 2 * physical + 1 + replica_capacity), 'int32', 4)
         if self.self_route:
             reserve('self_route_counts', (local, ranks), 'int32', 4)
+        if self.dispatch_tables:
+            reserve('dispatch_counts', (2, local, ranks), 'int32', 4)
         object.__setattr__(self, 'views', MappingProxyType(views))
         object.__setattr__(self, 'nbytes', align(cursor))
 

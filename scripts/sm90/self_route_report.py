@@ -4,7 +4,7 @@ import json
 import numpy as np
 
 
-def check_pulls(directory, placement):
+def check_pulls(directory, placement, check_count_table=False):
     """Read the final measured layer's actual routed rows, including gate weights."""
     with_inputs = []
     for rank in range(8):
@@ -14,6 +14,11 @@ def check_pulls(directory, placement):
     weights = np.stack([r["source_weights"] for r in with_inputs])
     if ids.shape != (8, 64, 6) or weights.shape != ids.shape:
         raise ValueError("expected per-source top-6 inputs for 64 streams")
+    if check_count_table:
+        logical_counts = np.stack([np.bincount(row[row >= 0], minlength=384) for row in ids], axis=1)
+        for rank, slots in enumerate(placement):
+            panel = np.load(directory / f"source-counts-r{rank}.npy", allow_pickle=False)
+            np.testing.assert_array_equal(panel, logical_counts[slots])
     tickets = []
     for dest, data in enumerate(with_inputs):
         src, token, gate = data["meta"].T
@@ -28,7 +33,7 @@ def check_pulls(directory, placement):
     return ids.size
 
 
-def write_traces(directory, dest, setup, receiver):
+def write_traces(directory, dest, setup, receiver, first_pull=False):
     """Sampled device intervals in microseconds relative to each rank's own graph start."""
     roles = {4: "shared GEMM L1", 9: "self-route index build" if receiver else "source index exchange",
              5: "ECO plan", 1: "dispatch / token pull", 8: "shared GEMM L2", 3: "combine"}
@@ -36,11 +41,14 @@ def write_traces(directory, dest, setup, receiver):
     for rank in range(8):
         with np.load(directory / f"sample-r{rank}.npz", allow_pickle=False) as z:
             spans, work, counts = z["roles"], z["tiles"], z["counts"].astype(np.int64)
+            origin = (int(z["graph_start_ns"]) if first_pull
+                      else min(int(spans[role, 0]) for role in roles))
+            if origin <= 0:
+                raise ValueError(f"missing graph origin on rank {rank}")
             begin, end = map(int, z["exchange_ticks_us"])
             exchange_us = (end - begin) & 0xffffffff
             if exchange_us > 1_000_000:
                 raise ValueError(f"invalid exchange timestamps on rank {rank}")
-        origin = min(int(spans[role, 0]) for role in roles)
         def span(track, name, start, end):
             if not origin <= start <= end:
                 raise ValueError(f"invalid GPU clocks on rank {rank}: {name}")
@@ -48,6 +56,14 @@ def write_traces(directory, dest, setup, receiver):
                         dur=(int(end)-int(start))/1000, args=dict(rank=rank, layer=8))
         for role, name in roles.items():
             kernel.append(span(f"role {role}", name, *spans[role]))
+        if first_pull and counts.sum():
+            # Role zero has no kernel. Its first sample word is the earliest
+            # activation TMA issue on this rank, in device globaltimer ns.
+            issue = int(spans[0, 0])
+            if not int(spans[1, 0]) <= issue <= int(spans[1, 1]):
+                raise ValueError(f"missing or invalid first token TMA on rank {rank}")
+            kernel.append(dict(ph="i", s="t", pid=rank, tid="role 1", name="first token TMA",
+                               ts=(issue-origin)/1000, args=dict(rank=rank, layer=8)))
         if len(work):
             kernel.append(span("routed", "routed GEMM", work[:, 1].min(), work[:, 2].max()))
         for cta, start, end in work:
@@ -57,6 +73,8 @@ def write_traces(directory, dest, setup, receiver):
                                 first_routed_us=(int(work[:, 1].min())-origin)/1000 if len(work) else None,
                                 slot_counts=counts.tolist(), tokens=int(counts.sum()),
                                 m_blocks=int(((counts+m-1)//m).sum()), active_slots=int((counts>0).sum())))
+        if first_pull:
+            rank_counts[-1]["first_pull_us"] = (issue-origin)/1000 if counts.sum() else None
     for name, records in (("kernel", kernel), ("absolute", kernel + tiles)):
         (dest / f"layer08.{name}.perfetto.json").write_text(json.dumps({"traceEvents": records}, separators=(",", ":")))
     (dest / "layer08.ranks.json").write_text(json.dumps(rank_counts, indent=2))

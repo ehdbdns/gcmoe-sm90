@@ -33,6 +33,11 @@ def test_index():
         os.environ.pop("GC_MOE_SM90_STATIC_REPLICAS", None)
         default = SM90GCBufferLayout(*args)
         assert default == on and not default.self_route
+        assert not default.dispatch_tables
+        with patch.dict(os.environ, GC_MOE_SM90_DISPATCH_TABLES="1"):
+            dispatch = SM90GCBufferLayout(*args)
+            assert dispatch.views["dispatch_counts"].shape == (2, physical // ranks, ranks)
+            assert all(dispatch.views[k] == v for k, v in default.views.items())
         with patch.dict(os.environ, GC_MOE_SM90_SELF_ROUTE="1"):
             receiver = SM90GCBufferLayout(*args)
             assert receiver.static_replicas and receiver.self_route
