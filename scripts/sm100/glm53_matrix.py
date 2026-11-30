@@ -523,11 +523,15 @@ def audit_cohort(arm, data, native):
     return paired, kv_modes
 
 
-def reduce(root, arms=ARMS, filename="main.csv"):
+def reduce(root, arms=ARMS, filename="main.csv", report_dir=None):
+    output = root if report_dir is None else report_dir
+    output.mkdir(parents=True, exist_ok=True)
     slot_budgets = os.getenv("GLM_SLOT_BUDGETS") == "1"
     native = (json.loads((root / "vanilla/result.json").read_text())
               if FAST_GRID or not PERFORMANCE_PAIR else None)
     summaries = []
+    moe_by_arm = {}
+    hydro_calls = None
     phases = {}
     for arm in arms:
         data = json.loads((root / arm / "result.json").read_text())
@@ -573,14 +577,14 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         m = ((counts + bm - 1) // bm).sum(-1)
         a = (counts > 0).sum(-1)
         if hydro:
-            from glm53_natureal import rank_span, CLOCK_MASK
+            from glm53_natureal import rank_span_ns, summary_routed
             ticks = np.stack([load(root, arm, "measure", r, "ticks") for r in range(8)], axis=2)
-            span = rank_span(ticks) * 1000
+            if ticks.shape != (*t.shape, 4):
+                raise ValueError("invalid Hydro entry/exit probe shape")
+            span = rank_span_ns(ticks)
             marks = np.stack([load(root, arm, "measure", r, "routed_ticks") for r in range(8)], axis=2)
-            if marks.shape != (1000, 75, 8, 2) or ticks.shape != (1000, 75, 8, 4) or np.any(marks[t > 0] == 0):
-                raise ValueError("missing Hydro summary clocks")
-            u = marks.view(np.uint32).astype(np.int64)
-            routed = np.where(t > 0, (u[..., 1] - (CLOCK_MASK - u[..., 0])) & CLOCK_MASK, 0)
+            routed, hydro_calls, hydro_audit = summary_routed(ticks, marks, t > 0, span)
+            (output / "hydro-clock-audit.json").write_text(json.dumps(hydro_audit, indent=2) + "\n")
         else:
             starts = [0, 1, 15] if arm.startswith("eco") else [0, 1]
             entries = clocks[..., starts]
@@ -670,7 +674,17 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 row.update(accepted_per_call=accepted[:, :, 0].mean(), accepted=int(accepted[:, :, 0].sum()),
                            offered=int(offered[:, :, 0].sum()), zero_accept_calls=int((accepted[:, :, 0] == 0).sum()))
                 row["accept_pct"] = 100 * row["accepted"] / row["offered"] if row["offered"] else None
-            if np.any(routed[t > 0] <= 0) or np.any(score.sum(-1) <= 0) or (SUMMARY_FIVE and np.any(routed > span)):
+            if np.any(score.sum(-1) <= 0):
+                raise ValueError("invalid routed cost")
+            if hydro:
+                if not hydro_calls.any():
+                    raise ValueError("no complete Hydro EP8 calls for routed prediction metrics")
+                # One bad rank affects all eight normalized shares and the top-two ranking.
+                # Quota/dispatch checks and whole-MoE metrics above still use every call.
+                row["routed_valid_calls"] = int(hydro_calls.sum())
+                row["routed_excluded_calls"] = int((~hydro_calls).sum())
+                score, routed = score[hydro_calls], routed[hydro_calls]
+            elif np.any(routed[t > 0] <= 0) or (SUMMARY_FIVE and np.any(routed > span)):
                 raise ValueError("invalid routed cost or timestamp span")
             row.update(
                 routed_mae_pp=100
@@ -686,6 +700,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 row["routed_top2_pct"] = 100 * (tied_weight * (routed >= second)).sum(-1).mean()
                 row["routed_slowest_gap_us"] = (tied_weight * gap).sum(-1).mean() / 1000
         if SUMMARY_FIVE:
+            moe_by_arm[arm] = span.max(-1) / 1000
             row.update(trace_level=1, endpoint="combine_warp_exit", planner="Hydro" if hydro else
                        "auction" if arm.startswith("eco") else None)
             if arm == "eco8_combine":
@@ -713,6 +728,9 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 phases[arm].update(routed_balance(routed), **launch_metrics(clocks))
                 row.update(repair_totals(root / arm))
         summaries.append(row)
+    if SUMMARY_FIVE and hydro_calls is not None:
+        for row in summaries:
+            row["moe_us_on_hydro_valid_calls"] = float(moe_by_arm[row["arm"]][hydro_calls].mean())
     if PERFORMANCE_PAIR and not SUMMARY_FIVE:
         if not FAST_GRID and tuple(arms) != PAIR_ARMS:
             raise ValueError("unexpected performance-pair schedule")
@@ -764,7 +782,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         by_arm = {row["arm"]: row for row in summaries}
         if "eco12" in by_arm and "eco8" in by_arm:
             by_arm["eco12"]["vs_eco8_pct"] = 100 * (by_arm["eco12"]["moe_us"] / by_arm["eco8"]["moe_us"] - 1)
-    with (root / filename).open("w") as f:
+    with (output / filename).open("w") as f:
         writer = csv.DictWriter(f, list(dict.fromkeys(k for row in summaries for k in row)))
         writer.writeheader()
         writer.writerows(summaries)
@@ -776,7 +794,10 @@ if __name__ == "__main__":
     p.add_argument("action", choices=("prepare", "plan", "report", *(SLOT_BUDGETS if os.getenv("GLM_SLOT_BUDGETS") == "1" else ARMS)))
     p.add_argument("root", type=Path)
     p.add_argument("--extra", type=int, choices=(1, 4, 8, 12), default=8)
+    p.add_argument("--report-dir", type=Path, help="separate output directory for the five-arm CPU reduction")
     args = p.parse_args()
+    if args.report_dir is not None and (args.action != "report" or not SUMMARY_FIVE):
+        p.error("--report-dir requires the five-arm summary report")
     root = args.root.resolve()
     if args.action == "prepare":
         prepare(root, Path(os.environ["GLM_MODEL"]))
@@ -786,7 +807,7 @@ if __name__ == "__main__":
         completed = tuple(a for a in PAIR_ARMS if (root / a / "result.json").is_file())
         if not completed or completed[0] != "vanilla":
             raise ValueError("missing native arm and reference banks")
-        reduce(root, completed)
+        reduce(root, completed, report_dir=args.report_dir)
         if completed != PAIR_ARMS:
             raise SystemExit(f"incomplete five-arm cohort: {completed}")
     elif args.action == "report" and PERFORMANCE_PAIR:

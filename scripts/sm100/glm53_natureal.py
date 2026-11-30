@@ -179,7 +179,7 @@ def verify_setup(workers, block_m=32):
             raise ValueError(f"unexpected upstream roles {w['loaded_roles']}")
 
 
-def rank_span(ticks):
+def rank_span_ns(ticks):
     if np.any(ticks == 0):
         raise ValueError("missing upstream entry or combine completion timestamp")
     unsigned = ticks.view(np.uint32).astype(np.int64)
@@ -188,7 +188,46 @@ def rank_span(ticks):
     elapsed = (unsigned[..., 3, None] - starts) & CLOCK_MASK
     if np.any(elapsed >= 1 << 31) or np.any(elapsed == 0):
         raise ValueError("invalid upstream device clock ordering")
-    return elapsed.max(-1) / 1000
+    return elapsed.max(-1)
+
+
+def rank_span(ticks):
+    return rank_span_ns(ticks) / 1000
+
+
+def summary_routed(ticks, marks, active, span):
+    """Check local routed endpoints against the independently timed MoE interval, in ns."""
+    if marks.shape != (*active.shape, 2) or np.any(marks[active] == 0):
+        raise ValueError("missing Hydro routed probes")
+    u = marks.view(np.uint32).astype(np.int64)
+    start, finish = CLOCK_MASK - u[..., 0], u[..., 1]
+    end = ticks[..., 3].view(np.uint32).astype(np.int64)
+    routed = np.where(active, (finish - start) & CLOCK_MASK, 0)
+    # Signed offsets relative to combine exit are meaningful across low-32 wrap.
+    half = 1 << 31
+    before = -(((start - end + half) & CLOCK_MASK) - half) - span
+    after = ((finish - end + half) & CLOCK_MASK) - half
+    ambiguous = (routed == 0) | (routed >= half)
+    bad = active & ((before > 0) | (after > 0) | ambiguous)
+    good_call = ~bad.any(axis=-1)
+    samples = np.argwhere(bad)
+    crosses_wrap = (end < span) | (finish < start)
+    audit = dict(rank_records=int(active.sum()), invalid_rank_records=len(samples),
+                 duration_exceeds_span=int(np.count_nonzero(active & (routed > span))),
+                 starts_before_graph=int(np.count_nonzero(active & (before > 0))),
+                 ends_after_combine=int(np.count_nonzero(active & (after > 0))),
+                 ambiguous_duration=int(np.count_nonzero(active & ambiguous)),
+                 affected_with_visible_wrap=int(np.count_nonzero(bad & crosses_wrap)),
+                 total_calls=good_call.size, valid_ep8_calls=int(good_call.sum()),
+                 max_early_start_ns=int(before[active].max(initial=0)),
+                 max_late_finish_ns=int(after[active].max(initial=0)), examples=[])
+    for step, layer, rank in samples[:50]:
+        i = (step, layer, rank)
+        audit["examples"].append(dict(step=int(step)+1, layer=int(layer)+3, rank=int(rank),
+            span_ns=int(span[i]), routed_ns=int(routed[i]), before_entry_ns=int(before[i]),
+            after_exit_ns=int(after[i]), tick_words=ticks[i].view(np.uint32).tolist(),
+            routed_words=u[i].tolist()))
+    return routed, good_call, audit
 
 
 def sample_traces(root, count):
