@@ -1,6 +1,6 @@
 # SM90 执行者对接
 
-当前 SM90 任务为 H20 EP8 每卡 BS64 的 ECO8 self-route 对比，两臂均开启静态副本表。[执行任务书](SM90_H20_SELF_ROUTE_PAIR.md)
+当前 SM90 任务为 H20 EP8 每卡 BS64 的 ECO8 dispatch 两张表对比，基线和候选均采用静态表 plan。[执行任务书](SM90_H20_DISPATCH_TABLES_PAIR.md)
 
 ## SM90 共享用卡
 

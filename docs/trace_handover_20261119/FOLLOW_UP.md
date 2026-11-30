@@ -1,4 +1,8 @@
-# 当前 SM90 任务 · H20 ECO8 self-route
+# 当前 SM90 任务 · H20 ECO8 dispatch 两张表
+
+每卡 64 条独立流，两臂重测。回执写入 `REPLY_SM90_H20_DISPATCH_TABLES_PAIR.md`。[执行任务书](../trace_executor_20261119/SM90_H20_DISPATCH_TABLES_PAIR.md)
+
+# 已完成 · H20 ECO8 self-route
 
 每卡 64 条独立流，两臂均使用静态副本表。回执写入 `REPLY_SM90_H20_SELF_ROUTE_PAIR.md`。[执行任务书](../trace_executor_20261119/SM90_H20_SELF_ROUTE_PAIR.md)
 
