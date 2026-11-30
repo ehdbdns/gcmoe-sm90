@@ -1,0 +1,100 @@
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/apis/gc_moe.py", line 178, in fp8_fp4_gc_moe
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     launch_gc_moe(config, y, l1_weights, l2_weights, call_buffer,
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py", line 854, in launch_gc_moe
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     binaries, arguments = prepare_role_binaries(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                           ^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py", line 799, in prepare_role_binaries
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     binaries = _get_or_compile_binaries(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py", line 219, in _get_or_compile_binaries
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     binaries = tuple(compile_roles())
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                      ^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py", line 754, in compile_roles
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     cubin = compile_kernel(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]             ^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/runtime/jit.py", line 188, in compile_kernel
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     compiled = cute.compile(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                ^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/compiler.py", line 1565, in __call__
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return self._compile(*args, **kwargs)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/compiler.py", line 1735, in _compile
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return func._dsl_object._func(func, *args, **kwargs)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 2764, in _func
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return self._func_impl(funcBody, *args, **kwargs)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 2814, in _func_impl
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     result = self.generate_mlir(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 2309, in generate_mlir
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     module, module_hash, result = self.generate_original_ir(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 1928, in generate_original_ir
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     module, result = self._maybe_profile(build_ir_module)()
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 1880, in build_ir_module
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     result = funcBody(*ir_args, **ir_kwargs)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py", line 2582, in __call__
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     activation_clamp, activation_alpha).launch(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                                         ^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass.py", line 2769, in launch
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     ret, name = kernel_generator(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                 ^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/dsl.py", line 3207, in kernel_wrapper
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     kernel_ret = funcBody(*ir_args, **ir_kwargs)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py", line 1316, in kernel
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     while current_expert < Int32(self.local_experts):
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 288, in ir_while_loop
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return func(*write_args)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py", line 1316, in while_region_154
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     while current_expert < Int32(self.local_experts):
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 300, in while_executor
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return executor.while_execute(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 184, in while_execute
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return self._while_dynamic(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass_ast_decorators.py", line 790, in _while_execute_dynamic
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return scf_gen.scf_execute_dynamic(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass_ast_decorators.py", line 232, in scf_execute_dynamic
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     region_result = builder(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                     ^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass_ast_decorators.py", line 777, in after_block_builder
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     after_results = while_after_block(*flat_args)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py", line 1318, in while_after_block_155
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     if cached_rank_expert != current_expert:
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 281, in ir_loop
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return func(pred, *write_args)
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py", line 1318, in if_region_156
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     if cached_rank_expert != current_expert:
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 317, in if_executor
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return executor.if_execute(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/base_dsl/ast_helpers.py", line 164, in if_execute
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return self._if_dynamic(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass_ast_decorators.py", line 645, in _if_execute_dynamic
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     return scf_gen.scf_execute_dynamic(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.20261128192017/results/dsl/lib64/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/cutlass_dsl/cutlass_ast_decorators.py", line 283, in scf_execute_dynamic
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     raise DSLUserCodeError(
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] cutlass.base_dsl.common.DSLUserCodeError: 
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] [91m[1merror[CONTAINER_STRUCTURE_CHANGED]:[0m `owner_rows` has a different structure at the end of this `if` than at the start (`owner_rows[0]` changed from type `!cute.ptr<i32, gmem>` to type `!cute.ptr<i32, gmem, align<16>>`). A value carried through a `if` must keep the same shape (same fields and the same number of parts) on every pass.
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]     [94m-->[0m /data0/home/admin/workspace/glm53-work/formal.b64-0RI5xmbt/results/canonical-upstream/gc_moe/impls/sm100_fp8_fp4_gc_moe.py:1318
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]      |
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] 1316 |             while current_expert < Int32(self.local_experts):
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] 1317 |                 if cutlass.const_expr(self.eco):
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] 1318 |                     if cached_rank_expert != current_expert:
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]      |                     [91m^[0m
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058]   [92msuggestion:[0m Give `owner_rows` the same structure on every branch and every pass of the `if`.
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] 
+(Worker_TP4_EP4 pid=4193099) ERROR 11-30 18:29:05 [multiproc_executor.py:1058] 
+(MainProcess pid=4171139) WARNING 11-30 18:29:10 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=6
+2026-11-30T18:29:13+08:00 released eco8_canonical
