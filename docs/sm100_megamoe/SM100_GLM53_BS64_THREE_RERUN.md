@@ -1,5 +1,7 @@
 # SM100 执行任务 · GLM-5.3 EP8 · BS64/rank 三臂重测
 
+本轮三臂已完成。下一项 SM100 任务仅新测 BS64/rank ECO8 self-route。[单臂任务书](./SM100_GLM53_BS64_ECO8_SELF_ROUTE.md)
+
 在分配的八张空闲 B300 上只执行每卡 64 条独立流这一批，全局 512 条流。按下表顺序新测三个臂。比较基准是本次测得的原生和 EPLB1。ECO 使用历史 BS128 每层 157.010 µs 的预取版本。[最快版历史回执](./REPLY_SM100_GLM53_B128_ECO8_SHARED_PREFETCH.md)
 
 | 顺序 | 实验臂 | 每卡冗余槽 | 每卡物理槽 | 图中 SM 分工 |
