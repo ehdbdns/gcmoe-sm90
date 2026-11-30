@@ -1,0 +1,209 @@
+"""Host adapter for unmodified Natureal GLM ECO and its device probe, EP8/BS64."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+from functools import lru_cache
+
+import numpy as np
+
+SHA = "64a95643adb15c1cc921c3d7e3ee48f35a4072a3"
+REPO = Path(__file__).resolve().parents[2]
+HISTORY = REPO / "docs/sm100_megamoe/glm53_formal_results/formal.b64-fjrShEpV"
+CLOCK_MASK = (1 << 32) - 1
+
+
+@lru_cache(maxsize=1)
+def host_packer():
+    # Only the base host packing convention is shared with the historic harness.
+    path = REPO / "source/gc_moe/eco/meta_sm90.py"
+    spec = importlib.util.spec_from_file_location("glm53_host_meta", path)
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    return host
+
+
+def host_metadata(row, unit_section):
+    host = host_packer()
+    ordered, _ = host.reorder_single_copy_first(row, 8)
+    if not np.array_equal(ordered, row) or len(row) != 320:
+        raise ValueError("GLM placement needs 40 slots/rank with single copies first")
+    core = host.build_eco_meta(row, 8, 256)
+    copies = core[16:16+256*16].view(np.uint16)
+    copies[copies == host.K_EMPTY] = 0xffff
+    core[:5] = (0x45434f31, 256, 320, 8, 32)
+    core[14:16] = (2, len(core))
+    assert len(core) % 4 == 0
+    section = unit_section(row, 8, 256).astype(np.int32)
+    return np.concatenate((core, section)), bool(section[3])
+
+
+class UpstreamTelemetry:
+    def __init__(self, buf, slots):
+        import torch
+        from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS, ECO_TRACE_RING_FIELDS
+
+        offset = (buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_trace_ring"]) // 4
+        ring = buf.buffer.view(torch.int32).flatten()[offset:offset+64*ECO_TRACE_RING_FIELDS]
+        self.rows = ring.reshape(64, ECO_TRACE_RING_FIELDS)[61:64]
+        self.stats = torch.empty(slots, device="cuda", dtype=torch.int32)
+        self.counts = torch.empty((1001, 75, slots), device="cuda", dtype=torch.int32)
+        self.ticks = torch.empty((1001, 75, 4), device="cuda", dtype=torch.int32)
+        self.lean = []
+
+    def prepare(self, row):
+        import torch
+        from gc_moe.eco.unit_ref import unit_section
+
+        meta, eligible = host_metadata(row, unit_section)
+        self.lean.append(eligible)
+        return torch.from_numpy(meta).cuda()
+
+    def begin(self, meta):
+        self.rows.zero_()
+        self.stats.zero_()
+        return dict(eco_meta=meta, eco_logical_experts=256, eco_state=None,
+                    cumulative_local_expert_recv_stats=self.stats)
+
+    def save(self, layer, idx):
+        import torch
+
+        # Upstream's probe rows 63, 62, 61; earliest timestamps are complemented.
+        marks = torch.stack((self.rows[2, 0], self.rows[1, 0], self.rows[0, 0], self.rows[1, 11]))
+        self.ticks[:, layer].index_copy_(0, idx, marks.unsqueeze(0))
+        self.counts[:, layer].index_copy_(0, idx, self.stats.unsqueeze(0))
+
+    def setup(self, state, ctx, stock_uva):
+        import torch
+        import gc_moe
+        import gc_moe.runtime.gc_moe as runtime
+        from gc_moe.eco.plan import eco_unit_config
+
+        if Path(gc_moe.__file__).resolve().parent != Path(os.environ["GLM_RUN"]).resolve() / "upstream/gc_moe":
+            raise RuntimeError("worker imported a different GC MoE package")
+        return dict(rank=state.rank, slots=state.slots, block_m=state.bm,
+                    gpu=str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid),
+                    kernel_revision=SHA, imported_from=gc_moe.__file__,
+                    loaded_roles=sorted({int(role) for role, digest in runtime._LOADED_KERNELS}),
+                    dispatch_sms=ctx.dispatch_sms, compute_sms=ctx.compute_sms,
+                    unit=eco_unit_config(8, state.bm, 64, 64), lean_layers=sum(self.lean),
+                    layers=len(self.lean), stock_uva_bytes=stock_uva,
+                    settings={k:v for k,v in os.environ.items() if k.startswith("GC_MOE_")})
+
+    def archive(self, folder, rank):
+        np.savez_compressed(folder / f"upstream-rank{rank}.npz", counts=self.counts[:-1].cpu().numpy(),
+                            ticks=self.ticks[:-1].cpu().numpy())
+
+
+def verify_setup(workers):
+    if sorted(w["rank"] for w in workers) != list(range(8)):
+        raise ValueError("eight distinct workers required")
+    for w in workers:
+        if (w["block_m"], w["slots"], w["layers"], w["unit"][-1], w["kernel_revision"]) != (32,40,75,1,SHA):
+            raise ValueError(f"upstream setup mismatch on rank {w['rank']}")
+        if w["loaded_roles"] != [1,2,3]:
+            raise ValueError(f"unexpected upstream roles {w['loaded_roles']}")
+
+
+def rank_span(ticks):
+    if np.any(ticks == 0):
+        raise ValueError("missing upstream entry or combine completion timestamp")
+    unsigned = ticks.view(np.uint32).astype(np.int64)
+    starts = CLOCK_MASK - unsigned[..., :3]
+    # Compare all entries to the same end modulo the 32-bit globaltimer.
+    elapsed = (unsigned[..., 3, None] - starts) & CLOCK_MASK
+    if np.any(elapsed >= 1 << 31) or np.any(elapsed == 0):
+        raise ValueError("invalid upstream device clock ordering")
+    return elapsed.max(-1) / 1000
+
+
+def sample_traces(root, count):
+    from eco_trace import calibration
+
+    folder = root / "eco8/perfetto"
+    layers = (8, 20, 32)
+    positions = np.load(root / "placement-extra8.npy").reshape(75, 8, 40)
+    events = {layer: [] for layer in layers}
+    paths = [folder / f"step0002-rank{r}.kineto.json" for r in range(8)]
+    epoch = None
+    for rank, path in enumerate(paths):
+        raw = json.loads(path.read_text())
+        base = int(raw["baseTimeNanoseconds"])
+        if epoch is None:
+            epoch = base
+        offset = (base - epoch) / 1000
+        anchors = np.load(folder / f"anchors-rank{rank}.npy")
+        timestamp, _ = calibration(path, anchors, epoch)
+        kernels = [e for e in raw["traceEvents"] if e.get("cat") == "kernel" and e.get("ph") == "X"]
+        with np.load(root / "eco8" / f"upstream-rank{rank}.npz") as data:
+            sample = data["ticks"][1].view(np.uint32)
+        for layer in layers:
+            marks = sample[layer-3]
+            end = int(anchors[0]) + ((int(marks[3]) - int(anchors[0])) & CLOCK_MASK)
+            start = end - round(float(rank_span(marks)) * 1000)
+            lo, hi = timestamp(start), timestamp(end)
+            selected = [e for e in kernels if e["ts"] + offset < hi and e["ts"] + e["dur"] + offset > lo]
+            if len(selected) < 3:
+                raise ValueError(f"incomplete Kineto GPU kernels, layer {layer}, rank {rank}")
+            events[layer].append(dict(ph="M", name="process_name", pid=rank, tid=0, args=dict(name=f"rank {rank}")))
+            for e in selected:
+                events[layer].append(dict(ph="X", cat="kernel", name=e["name"], ts=e["ts"]+offset,
+                                          dur=e["dur"], pid=rank, tid=e["tid"]))
+    for layer in layers:
+        stem = f"step0002-layer{layer:02}"
+        hist = json.loads((HISTORY / "eco8/perfetto" / f"{stem}.ranks.json").read_text())
+        slot = count[1, layer-3]
+        ids = positions[layer-3].ravel()
+        old = np.array([r["slot_counts"] for r in sorted(hist, key=lambda r:r["rank"])])
+        np.testing.assert_array_equal(np.bincount(ids, weights=slot.ravel(), minlength=256),
+                                      np.bincount(ids, weights=old.ravel(), minlength=256))
+        rows = [dict(rank=r, tokens=int(n.sum()), m_blocks=int(((n+31)//32).sum()),
+                     slot_counts=n.tolist()) for r,n in enumerate(slot)]
+        (folder / f"{stem}.ranks.json").write_text(json.dumps(rows))
+        (folder / f"{stem}.perfetto.json").write_text(json.dumps(dict(traceEvents=events[layer])))
+
+
+def report(root):
+    from glm53_self_route import baseline_rows
+
+    folder = root / "eco8"
+    old = json.loads((HISTORY / "pair-phases.json").read_text())["eco8"]
+    result = json.loads((folder / "result.json").read_text())
+    verify_setup(result["setup"])
+    spans, counts = [], []
+    for r in range(8):
+        with np.load(folder / f"upstream-rank{r}.npz") as data:
+            if data["counts"].shape != (1000,75,40) or data["ticks"].shape != (1000,75,4):
+                raise ValueError("incomplete run")
+            spans.append(rank_span(data["ticks"]))
+            counts.append(data["counts"])
+    count = np.stack(counts, axis=2)
+    tokens = count.sum(-1)
+    if (count < 0).any() or not (tokens.sum(-1) == 4096).all():
+        raise ValueError("incorrect EP8 slot counts")
+    sample_traces(root, count)
+    blocks = ((count + 31) // 32).sum(-1)
+    active = (count > 0).sum(-1)
+    moe = np.max(spans, axis=0)
+    windows = moe.reshape(20,50,75).mean((1,2))
+    delta = windows - np.array(old["moe_us_by_50_steps"])
+    value = float(moe.mean())
+    row = dict(moe_us=value, token_ir=float((tokens.max(-1)/tokens.mean(-1)).mean()),
+               total_m=float(blocks.sum(-1).mean()), peak_m=float(blocks.max(-1).mean()),
+               m_ir=float((blocks.max(-1)/blocks.mean(-1)).mean()), active_slots=float(active.sum(-1).mean()),
+               peak_active=float(active.max(-1).mean()))
+    references = {k:float(v["moe_us"]) for k,v in baseline_rows().items()}
+    summary = dict(upstream=SHA, historical=HISTORY.name, measurements=row, historical_moe_us=references,
+                   candidate_minus_eco8_us=value-references["eco8"],
+                   change_pct={k:100*(value/v-1) for k,v in references.items()},
+                   faster_windows=int((delta < 0).sum()), window_delta_us=delta.tolist(),
+                   moe_us_by_50_steps=windows.tolist(), calls=int(moe.size),
+                   timing="rank-local earliest dispatch/compute/plan probe to last combine-warp exit; max of eight",
+                   historical_probe="custom trace2", upstream_probe="Natureal LEAN_PROBE")
+    (root / "upstream-comparison.json").write_text(json.dumps(summary, indent=2)+"\n")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    import sys
+    report(Path(sys.argv[1]))

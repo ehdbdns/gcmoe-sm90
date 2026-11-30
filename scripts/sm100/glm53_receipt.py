@@ -91,7 +91,7 @@ def collect(root, out, rc):
             shutil.copy2(path, out / path.name)
     if (root / "canonical-control.json").is_file():
         receipt["control_reuse"] = json.loads((root / "canonical-control.json").read_text())
-    for item in ("canonical-control.json", "canonical-pair.json", "self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("upstream-comparison.json", "canonical-control.json", "canonical-pair.json", "self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)

@@ -42,6 +42,15 @@ DIGEST
 )
 echo "[prepare] each arm keeps its own live vLLM KV through both windows"
 df -h "$root"
+raw=${GLM_RAW_NATUREAL:-0}
+if [[ $raw == 1 ]]; then
+  [[ ${GLM_FAST_GRID:-0} == 1 && ${GLM_GRID_SOURCE:-} == 64 && -n ${GLM_SELF_ROUTE_REFERENCE:-} && -n $mask ]]
+  [[ -z ${GLM_CANONICAL_PAIR:-} && -z ${GLM_CANONICAL_CONTROL:-} ]]
+  (cd "$repo/scripts/sm100" && sha256sum -c natureal-64a9564.sha256)
+  mkdir "$root/upstream"
+  tar xzf "$repo/scripts/sm100/natureal-64a9564.tar.gz" -C "$root/upstream"
+  performance_pair=1
+else
 echo "[prepare] unpacking pinned upstream GC source"
 echo "67105182741957269ed1f3a321a091ea78a5ee363ba7707eb814baac8048370d  scripts/sm100/bruce-af5a7a7.tar.gz" | sha256sum -c -
 mkdir "$root/upstream"
@@ -97,6 +106,7 @@ else
   # These two explicit historical replay modes select their original kernels.
   if [[ ${GLM_SINGLETON_COUNTS:-0} == 1 ]]; then apply_gc_patch "$root/eco-upstream" singleton_counts; fi
   if [[ ${GLM_SLOT_TOTALS:-0} == 1 ]]; then apply_gc_patch "$root/eco-upstream" slot_totals; fi
+fi
 fi
 blib=$("$base" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
 storage=$(dirname "$(dirname "$root")")
@@ -176,7 +186,11 @@ export PYTHONPATH="$root/upstream:$repo/scripts/sm100:$repo/integration"
 if ! "$py" -c 'from cuda.bindings import driver as cu; assert hasattr(cu.CUdevWorkqueueConfigScope, "CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED")' >/dev/null 2>&1; then
   "$py" -m pip install --ignore-installed 'cuda-bindings==13.2.0' 'cuda-python==13.2.0'
 fi
-"$py" -c 'import gc_moe; from gc_moe.eco.meta_sm100 import build_eco_meta_sm100; from gc_moe.eco.measurement import snapshot'
+if [[ $raw == 1 ]]; then
+  "$py" -c 'import gc_moe, sys; from pathlib import Path; assert Path(gc_moe.__file__).resolve().parent == Path(sys.argv[1]) / "gc_moe"' "$root/upstream"
+else
+  "$py" -c 'import gc_moe; from gc_moe.eco.meta_sm100 import build_eco_meta_sm100; from gc_moe.eco.measurement import snapshot'
+fi
 export GC_MOE_SM100_TRACE=2 GC_MOE_ECO_PLAN_DISPATCH=1 GC_MOE_SM100_TRACE_EVENTS=65536
 if [[ -n ${GLM_LAUNCH_REFERENCE:-} ]]; then
   [[ ${GLM_ECO_ONLY:-0} == 1 ]] || { echo "launch comparison requires --eco-only" >&2; exit 2; }
@@ -390,6 +404,18 @@ WARM
     export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
     if [[ $arm == eco8 || $arm == eco8_canonical ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
   fi
+  if [[ $raw == 1 ]]; then
+    [[ $arm == eco8 ]]
+    arm_upstream="$root/upstream"
+    for key in ${!GC_MOE_@}; do
+      case "$key" in GC_MOE_NVCC|GC_MOE_PTXAS|GC_MOE_ECO_CACHE_DIR) ;; *) unset "$key";; esac
+    done
+    export GC_MOE_SELF_ROUTE=1 GC_MOE_ECO_HYDRO=1 GC_MOE_ECO_FUSED_PLAN=1 GC_MOE_ROUTING_WARPS=24
+    export GC_MOE_ECO_COMBINE_COPIES=1 GC_MOE_ECO_R3_EAGER_TMA=1 GC_MOE_ECO_SPLIT_COUNTS=1
+    export GC_MOE_ECO_INTERLEAVE=1 GC_MOE_ECO_OWNER_GATE=1 GC_MOE_ECO_FAST_SCAN=1
+    export GC_MOE_ECO_UNIT_HSPLIT=1 GC_MOE_ECO_UNIT_HORD=1 GC_MOE_ECO_UNIT_HREFINE=0
+    export GC_MOE_ECO_UNIT_HGRAPH=1 GC_MOE_ECO_UNIT_HAUG=4 GC_MOE_ECO_BLOCK_M=32 GC_MOE_LEAN_PROBE=1
+  fi
   PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
     "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
   export CUDA_VISIBLE_DEVICES=''
@@ -454,6 +480,11 @@ WARM
   pos=0
   retry=0
 done
+if [[ $raw == 1 ]]; then
+  (( cohort_rc == 0 )) || exit "$cohort_rc"
+  "$py" scripts/sm100/glm53_natureal.py "$root"
+  exit 0
+fi
 if [[ $performance_pair == 1 ]]; then
   if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && $cohort_rc != 0 && ! -s "$root/canonical-control.json" ]]; then
     exit "$cohort_rc"

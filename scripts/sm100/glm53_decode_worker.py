@@ -2,6 +2,7 @@
 
 import os
 import time
+
 from functools import wraps
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import torch.distributed as dist
 from glm53_weights import GlmWeights
 from glm53_matrix import BS, COUNT_FIRST, FAST_GRID, OFFLOAD_GIB, SEGMENT_STEPS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
 
+RAW_UPSTREAM = os.getenv("GLM_RAW_NATUREAL") == "1"
 ROOT = Path(os.environ["GLM_RUN"])
 ARM = os.environ["GLM_ARM"]
 LABEL = os.getenv("GLM_ARM_LABEL", ARM)
@@ -82,14 +84,20 @@ class Decode:
         if dist.get_world_size(self.group) != 8 or torch.cuda.get_device_capability()[0] != 10:
             raise ValueError("expected eight Blackwell ranks")
         self.buf = get_symm_buffer_for_gc_moe(self.group, p, SOURCE, 8, 6144, 2048, 1, eco=ARM == "eco")
-        if self.buf.trace_level != 2:
+        if not RAW_UPSTREAM and self.buf.trace_level != 2:
             raise ValueError("formal GLM cohort requires trace 2")
         self.bm = get_block_m_for_gc_moe(
             8, 256 if ARM == "eco" else p, self.buf.num_max_tokens_per_rank, SOURCE, 8
         )
         self.reader = GlmWeights(MODEL)
         self.bank, self.maps, self.samples = {}, {}, {}
-        row, inv, ct = slot_tables(np.arange(p) % 256)
+        if RAW_UPSTREAM:
+            from glm53_natureal import UpstreamTelemetry
+            self.upstream = UpstreamTelemetry(self.buf, self.slots)
+            self.bm = int(os.environ["GC_MOE_ECO_BLOCK_M"])
+            row = self.plan[0]
+        else:
+            row, inv, ct = slot_tables(np.arange(p) % 256)
         self.initial_layout = row.copy()
         load_start = time.monotonic()
         for layer in LAYERS:
@@ -101,10 +109,13 @@ class Decode:
                 for module in mlp.modules()
             ):
                 raise ValueError(f"prefill layer {layer} did not select the MXFP4 loader")
+            if RAW_UPSTREAM:
+                row = self.plan[layer - 3]
+                self.maps[layer] = self.upstream.prepare(row)
             self.bank[layer] = self.reader.load_gc(layer, row.reshape(8, -1)[self.rank])
-            if ARM != "vanilla":
+            if ARM != "vanilla" and not RAW_UPSTREAM:
                 self.maps[layer] = [torch.as_tensor(a, device="cuda") for a in (inv, ct)]
-            if ARM == "eco":
+            if ARM == "eco" and not RAW_UPSTREAM:
                 initial = eco_meta(row)
                 final = eco_meta(self.plan[layer - 3])
                 meta = torch.zeros(max(len(initial), len(final)), dtype=torch.int32, device="cuda")
@@ -159,7 +170,8 @@ class Decode:
 
     def wrapper(self, mlp, layer):
         from gc_moe import fp8_fp4_gc_moe
-        from gc_moe.eco.measurement import HEADER, snapshot
+        if not RAW_UPSTREAM:
+            from gc_moe.eco.measurement import HEADER, snapshot
         from gc_moe.layout.gc_moe import ECO_SIGNAL_OFFSETS, SIGNAL_OFFSETS
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
             grouped_topk,
@@ -218,7 +230,9 @@ class Decode:
             buf.topk_weights[:SOURCE].copy_(w)
             routed, shared = self.bank[layer]
             opts = {}
-            if ARM == "eco":
+            if RAW_UPSTREAM:
+                opts = self.upstream.begin(self.maps[layer])
+            elif ARM == "eco":
                 opts.update(
                     eco_meta=self.maps[layer][2], eco_state=self.maps[layer][3], eco_logical_experts=256
                 )
@@ -232,28 +246,33 @@ class Decode:
                 shared_recipe=(1, 128, 128),
                 **opts,
             )
-            head = buf.trace_header[: HEADER * 8].view(torch.int64)
-            counts = buf.trace_header[HEADER * 8 :].view(torch.int32)[: self.slots]
-            if COUNT_FIRST:
-                ticks = buf.buffer.narrow(0, SIGNAL_OFFSETS["count_row_ticks"], 16).view(torch.int64)
-                self.count_ticks[:, col].index_copy_(0, idx, ticks.unsqueeze(0))
-            if ORDERED_START:
-                gate_start = buf.buffer.narrow(0, SIGNAL_OFFSETS["first_gate_ns"], 8).view(torch.int64)
-                self.gate_starts[:, col].index_copy_(0, idx, gate_start)
-            self.clocks[:, col].index_copy_(0, idx, head[:21].unsqueeze(0))
-            self.recv[:, col].index_copy_(0, idx, counts.unsqueeze(0))
-            if not PERFORMANCE_PAIR:
-                self.tags[:, col].index_fill_(0, idx, layer)
-            if self.quota is not None:
-                off = buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_quota"] + 4 * self.rank * self.slots
-                quotas = buf.buffer.narrow(0, off, self.slots * 4).view(torch.int32)
-                self.quota[:, col].index_copy_(0, idx, quotas.unsqueeze(0))
-            if layer in SAMPLE and torch.cuda.is_current_stream_capturing():
-                self.samples[layer] = snapshot(buf)
+            if RAW_UPSTREAM:
+                self.upstream.save(col, idx)
+                if layer in SAMPLE and torch.cuda.is_current_stream_capturing():
+                    self.samples[layer] = True
+            else:
+                head = buf.trace_header[: HEADER * 8].view(torch.int64)
+                counts = buf.trace_header[HEADER * 8 :].view(torch.int32)[: self.slots]
                 if COUNT_FIRST:
-                    self.samples[layer]["count_row_ticks"] = ticks.clone()
+                    ticks = buf.buffer.narrow(0, SIGNAL_OFFSETS["count_row_ticks"], 16).view(torch.int64)
+                    self.count_ticks[:, col].index_copy_(0, idx, ticks.unsqueeze(0))
                 if ORDERED_START:
-                    self.samples[layer]["gate_start_ns"] = gate_start.clone()
+                    gate_start = buf.buffer.narrow(0, SIGNAL_OFFSETS["first_gate_ns"], 8).view(torch.int64)
+                    self.gate_starts[:, col].index_copy_(0, idx, gate_start)
+                self.clocks[:, col].index_copy_(0, idx, head[:21].unsqueeze(0))
+                self.recv[:, col].index_copy_(0, idx, counts.unsqueeze(0))
+                if not PERFORMANCE_PAIR:
+                    self.tags[:, col].index_fill_(0, idx, layer)
+                if self.quota is not None:
+                    off = buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_quota"] + 4 * self.rank * self.slots
+                    quotas = buf.buffer.narrow(0, off, self.slots * 4).view(torch.int32)
+                    self.quota[:, col].index_copy_(0, idx, quotas.unsqueeze(0))
+                if layer in SAMPLE and torch.cuda.is_current_stream_capturing():
+                    self.samples[layer] = snapshot(buf)
+                    if COUNT_FIRST:
+                        self.samples[layer]["count_row_ticks"] = ticks.clone()
+                    if ORDERED_START:
+                        self.samples[layer]["gate_start_ns"] = gate_start.clone()
             if layer == 77:
                 self.pos.add_(self.on)
             if local:
@@ -331,6 +350,8 @@ class GlmWorker:
         from gc_moe.runtime.gc_moe import get_context
 
         ctx = get_context(num_ranks=8)
+        if RAW_UPSTREAM:
+            return s.upstream.setup(s, ctx, stock_uva)
         return {
             "rank": s.rank,
             "slots": s.slots,
@@ -376,7 +397,7 @@ class GlmWorker:
     def glm_begin(self, phase):
         s = STATE
         if ARM != "vanilla":
-            if phase == "measure":
+            if phase == "measure" and not RAW_UPSTREAM:
                 s.place()
             path = ROOT / f"{phase}-reference-{s.rank}.pt"
             ri, rw = torch.load(path, weights_only=True, map_location="cpu", mmap=PERFORMANCE_PAIR)
@@ -384,7 +405,7 @@ class GlmWorker:
                 if dst.shape != src.shape or dst.dtype != src.dtype:
                     raise ValueError("reference bank incompatible")
                 dst.copy_(src)
-        if ARM == "eco":
+        if ARM == "eco" and not RAW_UPSTREAM:
             for state in s.maps.values():
                 state[3].zero_()
         if not PERFORMANCE_PAIR and os.getenv("GLM_REFIT4") == "1":
@@ -452,6 +473,15 @@ class GlmWorker:
         s.on.fill_(1)
         torch.cuda.synchronize()
 
+    def glm_check_upstream(self):
+        from glm53_natureal import rank_span
+        s = STATE
+        if self.phase != "stats" or s.pos.item() != 1:
+            raise ValueError("missing first upstream replay")
+        spans = rank_span(s.upstream.ticks[0].cpu().numpy())
+        return dict(rank=s.rank, max_us=float(spans.max()),
+                    tokens=s.upstream.counts[0].sum(-1).cpu().tolist())
+
     def glm_check_shared_prefetch(self):
         from glm53_shared_prefetch import replay_layer
         return replay_layer(STATE, count_first=COUNT_FIRST)
@@ -477,6 +507,10 @@ class GlmWorker:
         else:
             folder = ROOT / LABEL / "perfetto"
             ticks = self.window.finish(folder / f"step0002-rank{s.rank}.kineto.json")
+            if RAW_UPSTREAM:
+                np.save(folder / f"anchors-rank{s.rank}.npy", ticks)
+                del self.window
+                return True
             for layer, sample in s.samples.items():
                 if not PERFORMANCE_PAIR and (not torch.equal(sample["counts"], s.recv[1, layer - 3])
                                             or not torch.equal(sample["clocks"], s.clocks[1, layer - 3])):
@@ -502,7 +536,9 @@ class GlmWorker:
                 torch.save((s.ids[:-1].cpu(), s.gates[:-1].cpu()), ROOT / f"{phase}-reference-{s.rank}.pt")
                 if phase == "stats":
                     np.savez(folder / f"stats-rank{s.rank}.npz", counts=s.recv[:-1].cpu().numpy())
-            if phase == "measure":
+            if RAW_UPSTREAM and phase == "measure":
+                s.upstream.archive(folder, s.rank)
+            elif phase == "measure":
                 clocks = s.clocks[:-1].cpu().numpy()
                 extra = {}
                 if COUNT_FIRST:

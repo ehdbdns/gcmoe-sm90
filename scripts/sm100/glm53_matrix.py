@@ -292,7 +292,11 @@ def arm_run(root, arm):
     if FAST_GRID:
         result.update(start_policy=("independent_roots_shared_l1_descriptor_prefetch" if arm.startswith("eco")
                                     else "native_shared_first"), segment_steps=SEGMENT_STEPS)
-    if FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
+    if os.getenv("GLM_RAW_NATUREAL") == "1":
+        from glm53_natureal import verify_setup
+        verify_setup(result["setup"])
+        result["start_policy"] = "upstream_role_graph"
+    elif FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
         if SELF_ROUTE:
@@ -393,6 +397,10 @@ def arm_run(root, arm):
                 rpc("glm_profile", True)
             if step(collect=not PERFORMANCE_PAIR or (FAST_GRID and (arm == "vanilla" or SEGMENT_STEPS == 500))) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
+            if os.getenv("GLM_RAW_NATUREAL") == "1" and phase == "stats" and i == 0:
+                probe = rpc("glm_check_upstream")
+                if not np.all(np.array([r["tokens"] for r in probe]).sum(0) == 4096):
+                    raise ValueError("first upstream replay lost routes")
             if (COUNT_FIRST or ORDERED_START) and phase == "stats" and i == 0:
                 probe = rpc("glm_check_start")
                 (folder / "first-step-order.json").write_text(json.dumps(probe, indent=2) + "\n")
