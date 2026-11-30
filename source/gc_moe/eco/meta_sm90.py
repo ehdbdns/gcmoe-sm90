@@ -171,9 +171,42 @@ def prepare_meta(buf, physical_to_logical, num_ranks, num_logical):
                            for row in phy])
 
 
+def static_replica_index(meta, layers, experts, physical, ranks):
+    """Index each validated EcoMeta row without changing its archival or dispatch ABI.
+
+    Each row contains E descriptors (list offset << 8 | count), P active slot
+    IDs padded at the end, the replicated expert count and IDs, and P packed
+    physical-to-logical IDs (bit 16 marks an active slot).
+    """
+    rows = np.asarray(meta, dtype=np.int32).reshape(layers, 16 + 16 * experts + physical + ranks)
+    copy_end = 16 + 16 * experts
+    capacity = min(experts, physical - experts)
+    index = np.zeros((layers, experts + 2 * physical + 1 + capacity), dtype=np.int32)
+    for row, out in zip(rows, index):
+        copies = row[16:copy_end].astype('<i4', copy=False).view('<u2').reshape(experts, 32)
+        active = copies < K_EMPTY
+        counts = active.sum(axis=1)
+        slots = copies[active]
+        offsets = counts.cumsum() - counts
+        out[:experts] = (offsets << 8) | counts
+        out[experts:experts + len(slots)] = slots
+        replicated = np.flatnonzero(counts > 1)
+        n = experts + physical
+        out[n] = len(replicated)
+        out[n + 1:n + 1 + len(replicated)] = replicated
+        by_slot = out[-physical:]
+        by_slot[:] = row[copy_end:copy_end + physical]
+        by_slot[slots] |= 1 << 16
+    return index
+
+
 def install_prepared_meta(buf, meta):
     import torch
     with torch.inference_mode():
+        if buf.layout.static_replicas:
+            layout = buf.layout
+            index = static_replica_index(meta, layout.n_layers, layout.experts, layout.physical, layout.ranks)
+            buf.eco_replica_index.copy_(torch.as_tensor(index, device=buf.eco_meta.device))
         buf.eco_meta.copy_(torch.as_tensor(meta, dtype=torch.int32, device=buf.eco_meta.device))
         # The old state's quotas name physical slots in the previous placement.
         buf.eco_state.zero_()

@@ -1,0 +1,131 @@
+"""Compare two BS64/rank ECO8 live runs on the same stored source routes."""
+import csv
+import json
+from pathlib import Path
+import shutil
+import sys
+
+import numpy as np
+
+from live_bs_receipt import sample
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write_csv(path, rows):
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def compare(job):
+    out = job / "comparison"
+    out.mkdir(exist_ok=True)
+    checks = {}
+    timings = []
+    rows = []
+    stages = []
+    for i, arm in enumerate(("eco8_scan", "eco8_static")):
+        d = job / "bs64" / arm / "finished"
+        run = read(d / "run.json")
+        row = read(d / "row.json")
+        if (run["bs_per_rank"], run["global_streams"], run["variant"], run["continuous_kv"]) != (64, 512, "eco8", True):
+            raise ValueError(f"unexpected workload for {arm}")
+        if [r["static_replicas"] for r in run["setup"]] != [bool(i)] * 8:
+            raise ValueError(f"wrong planner switch on {arm}")
+        dest = out / arm
+        dest.mkdir(exist_ok=True)
+        for file in ("run.json", "row.json", "installed-slots.npy"):
+            shutil.copyfile(d / file, dest / file)
+        try:
+            diagnostic = sample(d, run)
+        except (OSError, KeyError, ValueError) as exc:
+            diagnostic = {"error": str(exc)}
+        (dest / "sample.json").write_text(json.dumps(diagnostic, indent=2))
+        layout = np.load(d / "installed-slots.npy", allow_pickle=False)
+        if layout.shape != (40, 448):
+            raise ValueError(f"unexpected installed placement {layout.shape}")
+        setup = [{k: v for k, v in r.items() if k != "static_replicas"}
+                 for r in sorted(run["setup"], key=lambda s: s["rank"])]
+        signature = dict(setup=setup, prompts=run["prompts_sha256"], prefill=run["prefill_steps"])
+        if not i:
+            base = d
+            base_layout = layout
+            base_signature = signature
+        else:
+            checks["setup_prompts_prefill"] = signature == base_signature
+            checks["installed_placements"] = np.array_equal(layout, base_layout)
+        graph, plan, waits = [], [], []
+        fingerprints = {}
+        stage_durations = []
+        for rank in range(8):
+            for phase in ("stats", "measure"):
+                key = f"{phase}-route-hashes-r{rank}.json"
+                hashes = read(d / key)
+                fingerprints[key] = hashes
+                if i:
+                    checks[key] = hashes == read(base / key)
+            marks = np.load(d / f"plan-stages-r{rank}.npy", allow_pickle=False)
+            if marks.shape != (240, 6):
+                raise ValueError(f"incomplete six-step stage sample on {arm} rank {rank}")
+            delta = np.diff(marks.astype(np.uint32), axis=1)
+            if np.any(delta > 1_000_000):
+                raise ValueError(f"invalid plan stage time on {arm} rank {rank}")
+            stage_durations.append(delta)
+            file = f"s0000-r{rank}.npz"
+            with np.load(d / file, allow_pickle=False) as data:
+                c, r = data["clocks"], data["ready"]
+                if r.shape != (40000, 6) or np.any(r[:, 4] <= 0) or np.any(r[:, 2] < r[:, 1]):
+                    raise ValueError(f"incomplete plan/ready clocks on {arm} rank {rank}")
+                graph.append((c[:, 3] - c[:, 0]) / 1000)
+                plan.append(r[:, 4] / 1000)
+                waits.append((r[:, 2] - r[:, 1]) / 1000)
+                if i:
+                    with np.load(base / file, allow_pickle=False) as ref:
+                        for field in ("counts", "auction"):
+                            checks[f"rank{rank}_{field}"] = np.array_equal(data[field], ref[field])
+                        checks[f"rank{rank}_predicted_cost"] = np.array_equal(c[:, 5], ref["clocks"][:, 5])
+                        checks[f"rank{rank}_repairs"] = np.array_equal(r[:, [3, 5]], ref["ready"][:, [3, 5]])
+            if i:
+                file = f"final-plan-r{rank}.npz"
+                with np.load(d / file) as final, np.load(base / file) as prior:
+                    for field in ("quota", "start", "state"):
+                        checks[f"rank{rank}_final_{field}"] = np.array_equal(final[field], prior[field])
+        stage_durations = np.stack(stage_durations)
+        for j, name in enumerate(("entry_to_wake", "tables_peer_counts_and_demand",
+                                  "initialization_and_cold_warm", "auction", "repairs_and_publish")):
+            stages.append(dict(arm=arm, stage=name, sampled_calls=240,
+                               rank_mean_us=stage_durations[:, :, j].mean(),
+                               rank_peak_us=stage_durations[:, :, j].max(axis=0).mean()))
+        g, p, waits = np.asarray(graph), np.asarray(plan), np.asarray(waits)
+        moe, longest = g.max(axis=0), p.max(axis=0)
+        if not np.isclose(moe.mean(), row["moe_us"]):
+            raise ValueError("inconsistent MoE boundaries")
+        (dest / "route-hashes.json").write_text(json.dumps(fingerprints, indent=2))
+        timings.append(moe.reshape(1000, 40))
+        rows.append(dict(**{**row, "arm": arm}, plan_peak_us=float(longest.mean()),
+                         plan_peak_p95_us=float(np.percentile(longest, 95)),
+                         graph_slow_ready_wait_us=float(waits[g.argmax(axis=0), np.arange(len(moe))].mean())))
+    passed = all(checks.values())
+    for row in rows:
+        row["vs_scan_moe_pct"] = 100 * (row["moe_us"] / rows[0]["moe_us"] - 1) if passed else None
+        row["vs_scan_plan_pct"] = 100 * (row["plan_peak_us"] / rows[0]["plan_peak_us"] - 1) if passed else None
+    write_csv(out / "main_table.csv", rows)
+    write_csv(out / "plan_stages.csv", stages)
+    windows = []
+    for start in range(0, 1000, 50):
+        before, after = [t[start:start + 50].mean() for t in timings]
+        windows.append(dict(first_step=start + 1, last_step=start + 50, scan_us=before, static_us=after,
+                            vs_scan_moe_pct=100*(after/before-1) if passed else None))
+    write_csv(out / "windows.csv", windows)
+    (out / "checks.json").write_text(json.dumps({"paired": passed, "checks": checks}, indent=2))
+    if not passed:
+        raise ValueError("unpaired workload or different ECO outputs; see comparison/checks.json")
+    print((out / "main_table.csv").read_text())
+
+
+if __name__ == "__main__":
+    compare(Path(sys.argv[1]).resolve())

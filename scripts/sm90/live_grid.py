@@ -108,6 +108,9 @@ def run(folder):
     meta = dict(bs_per_rank=size, global_streams=total, arm=arm, setup=engine.collective_rpc("_gc_live_setup"),
                 prompt_min=min(map(len, prompts)), prompt_max=max(map(len, prompts)), segments=[],
                 kv_tokens=engine.engine_core.engine_core.vllm_config.cache_config.kv_cache_size_tokens)
+    if os.getenv("SM90_REPLICA_PAIR") == "1":
+        import hashlib
+        meta["prompts_sha256"] = hashlib.sha256(json.dumps(prompts, separators=(",", ":")).encode()).hexdigest()
     cohort_steps = 0
     limit = 2000
     for phase in ("stats", "measure"):

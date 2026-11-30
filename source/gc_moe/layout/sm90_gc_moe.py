@@ -47,6 +47,7 @@ class SM90GCBufferLayout:
     n_layers: int = field(init=False)
     eco_per_layer: bool = field(init=False)
     eco_max_copies: int = field(init=False)
+    static_replicas: bool = field(init=False)
     ir_steps: int = field(init=False)
     pull_trace: bool = field(init=False)
     release_trace: bool = field(init=False)
@@ -75,6 +76,7 @@ class SM90GCBufferLayout:
         object.__setattr__(self, 'n_layers', layers)
         object.__setattr__(self, 'eco_per_layer', self.eco and os.environ.get('GC_MOE_ECO_PER_LAYER', '1') == '1')
         object.__setattr__(self, 'eco_max_copies', min(width, ranks))
+        object.__setattr__(self, 'static_replicas', self.eco and os.getenv('GC_MOE_SM90_STATIC_REPLICAS') == '1')
         def optional_capacity(switch, default, count, default_count):
             if os.environ.get(switch, default) != '1':
                 return 0
@@ -444,6 +446,10 @@ class SM90GCBufferLayout:
             reserve('shared_l2_acts_sf', (capacity, intermediate * shared_experts // 32), 'float32', 4)
             reserve('shared_l1_done', ((capacity + 7) // 8,), 'int32', 4)
             reserve('shared_y', (capacity, hidden), 'bfloat16', 2)
+        if self.static_replicas:
+            # Append the planner-only view so all existing workspace offsets stay stable.
+            replica_capacity = min(experts, physical - experts)
+            reserve('eco_replica_index', (layers, experts + 2 * physical + 1 + replica_capacity), 'int32', 4)
         object.__setattr__(self, 'views', MappingProxyType(views))
         object.__setattr__(self, 'nbytes', align(cursor))
 

@@ -886,6 +886,8 @@ class GCMoEExperts(mk.FusedMoEExpertsModular):
                                                  buf.route_ordinal[:tokens])
         elif tape is not None and not buf.layout.matrix:
             buf.route_ordinal[:tokens].fill_(-1)
+        if record_source and hasattr(buf, 'replica_pair') and tokens == buf.replica_pair.ids.shape[1]:
+            topk_ids, topk_weights = buf.replica_pair.select(topk_ids, topk_weights, _LAYER_ROW[id(packed[0][0])])
         destination = getattr(buf, 'mega', buf)
         destination.x[:tokens].copy_(xq.view(tokens, -1))
         destination.x_sf[:tokens].copy_(xsf.view(tokens, -1))
@@ -1482,6 +1484,11 @@ class GCMoEExperts(mk.FusedMoEExpertsModular):
             if os.getenv('SM90_EIGHT_BACKEND') == 'mega':
                 from sm90_eight import init_mega
                 init_mega(self._buffer, self.moe_config.hidden_dim, self.moe_config.intermediate_size)
+            if os.getenv('SM90_REPLICA_PAIR') == '1':
+                from sm90_replica_pair import ReplicaPairRoutes
+                buf = self._buffer
+                buf.replica_pair = ReplicaPairRoutes(buf.buffer.device, int(os.environ['GC_MOE_SOURCE_BATCH']),
+                                                     buf.num_topk, buf.layout.n_layers)
             if os.environ.get('GC_MOE_FIXED_DIR'):
                 from fixed_workload import RouteTape
                 buf = self._buffer

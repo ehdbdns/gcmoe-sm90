@@ -27,6 +27,9 @@ def register_live_rpc(worker, get_buffer):
         if (first - 1) % buf.layout.n_layers:
             raise ValueError(f"unaligned decode epoch {first}")
         buf.live_first = first
+        if hasattr(buf, "replica_pair"):
+            buf.replica_pair.begin(os.environ["SM90_REPLICA_BASE"], phase, buf.rank_idx,
+                                   replay=buf.layout.static_replicas)
         if phase == "measure":
             if buf.layout.ready_clocks:
                 buf.ready_clocks.zero_()
@@ -53,6 +56,10 @@ def register_live_rpc(worker, get_buffer):
         if not torch.equal(rows[:, -1], epochs) or (rows[:, :-1] < 0).any().item():
             raise ValueError("invalid per-slot device history")
         counts = rows[:, :-1].contiguous()
+        if hasattr(buf, "replica_pair"):
+            if offset != 0 or steps != 1000:
+                raise ValueError("H20 replica comparison requires a single full phase")
+            buf.replica_pair.finish(directory, phase, buf.rank_idx, replay=buf.layout.static_replicas)
         if phase == "stats":
             if os.environ["GC_MOE_MATRIX_ARM"] != "vanilla":
                 if offset == 0:
@@ -68,6 +75,15 @@ def register_live_rpc(worker, get_buffer):
             data["ready"] = buf.ready_clocks.index_select(0, idx).cpu().numpy()
             if offset == 0 and buf.rank_idx == 0:
                 np.save(Path(directory) / "installed-slots.npy", buf.slot_logical.cpu().numpy(), allow_pickle=False)
+        if hasattr(buf, "replica_pair"):
+            np.savez(Path(directory) / f"final-plan-r{buf.rank_idx}.npz",
+                     quota=buf.eco_quota.cpu().numpy(), start=buf.eco_quota_start.cpu().numpy(),
+                     state=buf.eco_state.cpu().numpy())
+            tail = epochs[-240:]
+            marks = buf.eco_tl.reshape(256, 21).index_select(0, tail % 256)
+            if not torch.equal(marks[:, 0], tail.to(marks.dtype)):
+                raise ValueError("stale plan stage timestamps in last six decode steps")
+            np.save(Path(directory) / f"plan-stages-r{buf.rank_idx}.npy", marks[:, 2:8].cpu().numpy())
         if buf.eco:
             data["auction"] = buf.auction_counts.index_select(0, idx).cpu().numpy()
             if torch.count_nonzero(buf.auction_small.index_select(0, idx)).item():
@@ -123,6 +139,8 @@ def register_live_rpc(worker, get_buffer):
                    geometry=prepared_split_geometry(buf.layout, size), ready_clocks=buf.layout.ready_clocks)
         if os.getenv("SM90_LIVE_24") == "1":
             out["launch_order"] = list(out["geometry"])
+        if hasattr(buf, "replica_pair"):
+            out["static_replicas"] = buf.layout.static_replicas
         if buf.eco:
             peak_move, second_min_gain = prepared_peak_policy(buf.layout, size)
             out.update(price=prepared_matrix_price(buf.layout, size), peak_move=peak_move, second_min_gain=second_min_gain,

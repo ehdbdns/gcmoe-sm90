@@ -134,6 +134,10 @@ class SM90GCMoERoleKernel:
         # [T17-PERLAYER] One EcoMeta row per MoE layer, matching DeepInfer's
         # per-layer `physical_to_logical_map` / `logical_count`.
         self.eco_per_layer = layout.eco_per_layer
+        self.static_replicas = role == 5 and layout.static_replicas
+        if self.static_replicas:
+            self.replica_row_words = layout.views['eco_replica_index'].shape[1]
+            self.replica_shared_words = self.replica_row_words - self.physical
         self.eco_meta_stride = (16 + int(getattr(config, 'eco_logical_experts', 0) or 0) * 16
                                 + int(getattr(config, 'physical', 0) or 0)
                                 + int(config.ranks))
@@ -413,6 +417,8 @@ class SM90GCMoERoleKernel:
         self.eco_quota_off = take(P)    # quota per slot
         self.eco_tot_off = take(1)      # sum of T
         self.eco_flag_off = take(1)     # warm (1) / cold (0)
+        if self.static_replicas:
+            self.eco_index_off = take(self.replica_shared_words)
         self.eco_smem = (off + 1023) // 1024 * 1024
         if self.eco_smem > 200 * 1024:
             raise ValueError(f'ECO plan smem {self.eco_smem} exceeds the 200 KB budget')
@@ -702,10 +708,36 @@ class SM90GCMoERoleKernel:
 
     # ---- cold start (unit_ref L107-129) -------------------------------
     @cute.jit
+    def _plan_ncopies(self, base, slab, e):
+        if cutlass.const_expr(self.static_replicas):
+            return self._eco_s(slab, self.eco_index_off, e) & Uint32(255)
+        return self._eco_ncopies(base, e)
+
+    @cute.jit
+    def _plan_slot(self, base, slab, e, k):
+        # Callers supply an active copy ordinal.
+        if cutlass.const_expr(self.static_replicas):
+            start = self._eco_s(slab, self.eco_index_off, e) >> Uint32(8)
+            return self._eco_s(slab, self.eco_index_off, Uint32(self.eco_logical) + start + Uint32(k))
+        return self._eco_slot_of(base, e, k)
+
+    @cute.jit
+    def _plan_replica_count(self, slab):
+        if cutlass.const_expr(self.static_replicas):
+            return self._eco_s(slab, self.eco_index_off, Uint32(self.eco_logical + self.physical))
+        return Uint32(self.eco_logical)
+
+    @cute.jit
+    def _plan_replica_expert(self, slab, i):
+        if cutlass.const_expr(self.static_replicas):
+            return self._eco_s(slab, self.eco_index_off, Uint32(self.eco_logical + self.physical + 1) + i)
+        return Uint32(i)
+
+    @cute.jit
     def _eco_cold_key(self, base: Uint64, slab: cute.Pointer, e: Uint32,
                       xs, j: cutlass.Constexpr):
         """t0[rank]*bm - (x%bm)*(wb+bm) (unit_ref L118)."""
-        s = self._eco_slot_of(base, e, j)
+        s = self._plan_slot(base, slab, e, j)
         S = self.physical // self.ranks
         t0 = self._eco_s(slab, self.eco_T0_off, s // Uint32(S))
         x = xs[j]
@@ -742,12 +774,12 @@ class SM90GCMoERoleKernel:
         # x[s]: even split over the ACTIVE copies; the first copy takes the rest
         for s in cutlass.range(tid, P, self.threads):
             phy = self._eco_s(slab, self.eco_phy_off, s)
-            nc = self._eco_ncopies(base, phy)
+            nc = self._plan_ncopies(base, slab, phy)
             n = self._eco_s(slab, self.eco_n_off, phy)
             x = Uint32(0)
             if self._eco_s(slab, self.eco_act_off, s) != Uint32(0) and nc > Uint32(0):
                 x = n // nc
-                if self._eco_slot_of(base, phy, 0) == s:
+                if self._plan_slot(base, slab, phy, 0) == s:
                     x = x + (n - (n // nc) * nc)
             self._eco_set(slab, self.eco_x_off, s, x)
         cute.arch.sync_threads()
@@ -755,9 +787,10 @@ class SM90GCMoERoleKernel:
         # [ECO-SM90] debug: expose the cold-start estimate (x and T0) so a GPU
         # run can be diffed against the CPU reference bit for bit.
         # per replicated expert (one thread each)
-        for e in cutlass.range(tid, E, self.threads):
+        for irep in cutlass.range(tid, self._plan_replica_count(slab), self.threads):
+            e = self._plan_replica_expert(slab, irep)
             n = self._eco_s(slab, self.eco_n_off, e)
-            nc = self._eco_ncopies(base, e)
+            nc = self._plan_ncopies(base, slab, e)
             if nc > Uint32(1) and n > Uint32(0):
                 k = self._eco_s(slab, self.eco_k_off, e)
                 g = cute.make_rmem_tensor((self.eco_max_copies,), Uint32)
@@ -768,7 +801,7 @@ class SM90GCMoERoleKernel:
                     v = Uint32(0)
                     xv = Uint32(0)
                     if Uint32(j) < nc:
-                        s = self._eco_slot_of(base, e, j)
+                        s = self._plan_slot(base, slab, e, j)
                         xv = self._eco_s(slab, self.eco_x_off, s)
                         v = xv // Uint32(bm)
                     g[j] = v
@@ -807,11 +840,11 @@ class SM90GCMoERoleKernel:
                             seen = Uint32(1)
                 for j in cutlass.range_constexpr(self.eco_max_copies):
                     if Uint32(j) < nc:
-                        s = self._eco_slot_of(base, e, j)
+                        s = self._plan_slot(base, slab, e, j)
                         self._eco_set(slab, self.eco_y_off, s,
                                       g[j] - (Uint32(1) if j == jp else Uint32(0)))
                 self._eco_set(slab, self.eco_part_off, e,
-                              self._eco_slot_of(base, e, jp))
+                              self._plan_slot(base, slab, e, jp))
         cute.arch.sync_threads()
 
     # ---- warm start (unit_ref L131-173) -------------------------------
@@ -851,9 +884,10 @@ class SM90GCMoERoleKernel:
         # (1) congruent inverse: which copy held the previous partial?
         #     u[j] = (qs[j] - [j == own] * remp) / bm + [j == own]
         #     own == -1 (inconsistent previous plan) drops the expert's units.
-        for e in cutlass.range(tid, E, self.threads):
+        for irep in cutlass.range(tid, self._plan_replica_count(slab), self.threads):
+            e = self._plan_replica_expert(slab, irep)
             n = self._eco_s(slab, self.eco_n_off, e)
-            nc = self._eco_ncopies(base, e)
+            nc = self._plan_ncopies(base, slab, e)
             if nc > Uint32(1) and n > Uint32(0):
                 npv = state[P + e]
                 kp = (npv + Uint32(bm - 1)) // Uint32(bm)
@@ -863,7 +897,7 @@ class SM90GCMoERoleKernel:
                     remp = npv - (kp - Uint32(1)) * Uint32(bm)
                     for j in cutlass.range_constexpr(self.eco_max_copies):
                         if Uint32(j) < nc:
-                            qs = state[self._eco_slot_of(base, e, j)]
+                            qs = state[self._plan_slot(base, slab, e, j)]
                             # only the partial owner has (quota - remp) % bm == 0
                             if (own == Uint32(0xFFFFFFFF) and qs >= remp
                                     and (qs - remp) % Uint32(bm) == Uint32(0)):
@@ -871,14 +905,14 @@ class SM90GCMoERoleKernel:
                 if own != Uint32(0xFFFFFFFF):
                     for j in cutlass.range_constexpr(self.eco_max_copies):
                         if Uint32(j) < nc:
-                            s = self._eco_slot_of(base, e, j)
+                            s = self._plan_slot(base, slab, e, j)
                             qs0 = state[s] - (remp if j == own else Uint32(0))
                             u = qs0 // Uint32(bm) + (Uint32(1) if j == own else Uint32(0))
                             self._eco_set(slab, self.eco_u_off, s, u)
                             self._eco_set(slab, self.eco_g_off, s,
                                           u - (Uint32(1) if j == own else Uint32(0)))
                     self._eco_set(slab, self.eco_pn_off, e,
-                                  self._eco_slot_of(base, e, own))
+                                  self._plan_slot(base, slab, e, own))
         cute.arch.sync_threads()
 
         # (2) rank-time estimate from the kept units + this call's partial sizes
@@ -892,9 +926,10 @@ class SM90GCMoERoleKernel:
         self._eco_rank_time(slab, self.eco_x_off, self.eco_T0_off)
 
         # (3) delta = k - sum(u) against ONE estimate, then move the partial
-        for e in cutlass.range(tid, E, self.threads):
+        for irep in cutlass.range(tid, self._plan_replica_count(slab), self.threads):
+            e = self._plan_replica_expert(slab, irep)
             n = self._eco_s(slab, self.eco_n_off, e)
-            nc = self._eco_ncopies(base, e)
+            nc = self._plan_ncopies(base, slab, e)
             if nc > Uint32(1) and n > Uint32(0):
                 u = cute.make_rmem_tensor((self.eco_max_copies,), Uint32)
                 add = cute.make_rmem_tensor((self.eco_max_copies,), Uint32)
@@ -906,7 +941,7 @@ class SM90GCMoERoleKernel:
                     v = Uint32(0)
                     t = Uint32(0)
                     if Uint32(j) < nc:
-                        s = self._eco_slot_of(base, e, j)
+                        s = self._plan_slot(base, slab, e, j)
                         v = self._eco_s(slab, self.eco_u_off, s)
                         t = self._eco_s(slab, self.eco_T0_off, s // Uint32(S))
                         if s == pn:
@@ -965,11 +1000,11 @@ class SM90GCMoERoleKernel:
                     own = bj
                 for j in cutlass.range_constexpr(self.eco_max_copies):
                     if Uint32(j) < nc:
-                        s = self._eco_slot_of(base, e, j)
+                        s = self._plan_slot(base, slab, e, j)
                         self._eco_set(slab, self.eco_y_off, s,
                                       u[j] - (Uint32(1) if j == own else Uint32(0)))
                 self._eco_set(slab, self.eco_part_off, e,
-                              self._eco_slot_of(base, e, own))
+                              self._plan_slot(base, slab, e, own))
         cute.arch.sync_threads()
 
     # ---- auction (unit_ref L176-265, one-hop rounds) -------------------
@@ -1004,9 +1039,9 @@ class SM90GCMoERoleKernel:
         if (Int32(value) - Int32(self.eco_slack)) * Int32(self.ranks) > Int32(total):
             hit = Uint32(0)
         peak = max(load - shed, value)
-        nc = self._eco_ncopies(base, e)
+        nc = self._plan_ncopies(base, slab, e)
         for j in cutlass.range(nc):
-            other = self._eco_slot_of(base, e, j)
+            other = self._plan_slot(base, slab, e, j)
             if other // width != src // width:
                 qb = self._eco_s(slab, self.eco_quota_off, other)
                 recv = self._eco_s(slab, self.eco_T_off, other // width)
@@ -1087,8 +1122,12 @@ class SM90GCMoERoleKernel:
             qa = self._eco_s(slab, self.eco_quota_off, src)
             if qa > Uint32(0) and self._eco_s(slab, self.eco_act_off, src) != Uint32(0):
                 e = self._eco_s(slab, self.eco_phy_off, src)
-                # Directly read this active copy's descriptor, including sentinel/passive bits.
-                dst = self._eco_copy(base, e, copy_idx)
+                if cutlass.const_expr(self.static_replicas):
+                    dst = Uint32(0x7fff)
+                    if copy_idx < self._plan_ncopies(base, slab, e):
+                        dst = self._plan_slot(base, slab, e, copy_idx)
+                else:
+                    dst = self._eco_copy(base, e, copy_idx)
                 if dst < Uint32(self.physical) and dst // Uint32(width) != donor:
                     qb = self._eco_s(slab, self.eco_quota_off, dst)
                     before = self._eco_s(slab, self.eco_T_off, dst // Uint32(width))
@@ -1133,7 +1172,7 @@ class SM90GCMoERoleKernel:
                     pair, part = choice // Uint32(2), choice % Uint32(2)
                     a = donor * Uint32(width) + pair // Uint32(self.eco_max_copies)
                     e = self._eco_s(slab, self.eco_phy_off, a)
-                    b = self._eco_slot_of(base, e, pair % Uint32(self.eco_max_copies))
+                    b = self._plan_slot(base, slab, e, pair % Uint32(self.eco_max_copies))
                     qa, qb = self._eco_s(slab, self.eco_quota_off, a), self._eco_s(slab, self.eco_quota_off, b)
                     amount = qa % Uint32(self.max_m) if part else Uint32(self.max_m)
                     shed, inc, _ = self._eco_transfer_cost(qa, qb, amount)
@@ -1177,7 +1216,7 @@ class SM90GCMoERoleKernel:
         # One thread per slot; parallel-safe because each writes only its own.
         for s0 in cutlass.range(tid, P, self.threads):
             e = self._eco_s(slab, self.eco_phy_off, s0)
-            nc = self._eco_ncopies(base, e)
+            nc = self._plan_ncopies(base, slab, e)
             r0 = s0 // Uint32(S)
             tmax = self._eco_s(slab, self.eco_T_off, r0)
             hit = Uint32(0)
@@ -1192,7 +1231,7 @@ class SM90GCMoERoleKernel:
                 bi = Uint32(0)
                 for k in cutlass.range_constexpr(self.eco_max_copies):
                     if k < nc:
-                        s1 = self._eco_slot_of(base, e, k)
+                        s1 = self._plan_slot(base, slab, e, k)
                         if s1 != s0:
                             in1 = self._eco_in(slab, s1, ip)
                             v = self._eco_s(slab, self.eco_T_off, s1 // Uint32(S)) + in1
@@ -1469,16 +1508,28 @@ class SM90GCMoERoleKernel:
             # ---- static tables: phy[slot] and act[slot] -------------------
             # `act` marks the copies the plan may split an expert over; the
             # passive duplicates a rank holds are never planned (unit_ref L36).
-            for s in cutlass.range(tid, P, 32):
-                phy = self._eco_phy(base, s)
-                self._eco_set(slab, self.eco_phy_off, s, phy)
-                nc = self._eco_ncopies(base, phy)
-                act = Uint32(0)
-                for k in cutlass.range_constexpr(self.eco_max_copies):
-                    if k < nc:
-                        if self._eco_slot_of(base, phy, k) == s:
-                            act = Uint32(1)
-                self._eco_set(slab, self.eco_act_off, s, act)
+            if cutlass.const_expr(self.static_replicas):
+                index = self._field(base, 'eco_replica_index', Uint32)
+                if cutlass.const_expr(self.eco_per_layer):
+                    layer = (epoch + Uint32(self.n_layers - 1)) % Uint32(self.n_layers)
+                    index = index + Uint64(layer) * Uint64(self.replica_row_words)
+                for i in cutlass.range(tid, self.replica_shared_words, 32):
+                    self._eco_set(slab, self.eco_index_off, i, index[i])
+                for s in cutlass.range(tid, P, 32):
+                    packed = index[Uint32(self.replica_shared_words) + s]
+                    self._eco_set(slab, self.eco_phy_off, s, packed & Uint32(0xffff))
+                    self._eco_set(slab, self.eco_act_off, s, packed >> Uint32(16))
+            else:
+                for s in cutlass.range(tid, P, 32):
+                    phy = self._eco_phy(base, s)
+                    self._eco_set(slab, self.eco_phy_off, s, phy)
+                    nc = self._eco_ncopies(base, phy)
+                    act = Uint32(0)
+                    for k in cutlass.range_constexpr(self.eco_max_copies):
+                        if k < nc:
+                            if self._eco_slot_of(base, phy, k) == s:
+                                act = Uint32(1)
+                    self._eco_set(slab, self.eco_act_off, s, act)
         else:
             # ---- counts + broadcast (warps 1..15, helper barriers only) ---
             self._eco_count_and_broadcast(base, peers, rank, tokens, tid, gen)
@@ -1501,7 +1552,10 @@ class SM90GCMoERoleKernel:
         # [ECO-SM90] Read LOCAL only: every rank broadcast its row into OUR
         # buffer before the barrier (SM100 L293 write / L304-341 read).
         for e in cutlass.range(tid, E, self.threads):
-            s0 = self._eco_copy(base, Uint32(e), 0)
+            if cutlass.const_expr(self.static_replicas):
+                s0 = self._plan_slot(base, slab, Uint32(e), 0)
+            else:
+                s0 = self._eco_copy(base, Uint32(e), 0)
             running = Uint32(0)
             if s0 != Uint32(0x7FFF):
                 slot = s0 & Uint32(0x7FFF)
@@ -1579,7 +1633,7 @@ class SM90GCMoERoleKernel:
         for s in cutlass.range(tid, P, self.threads):
             phy = self._eco_s(slab, self.eco_phy_off, s)
             if (self._eco_s(slab, self.eco_act_off, s) != Uint32(0)
-                    and self._eco_ncopies(base, phy) == Uint32(1)):
+                    and self._plan_ncopies(base, slab, phy) == Uint32(1)):
                 n = self._eco_s(slab, self.eco_n_off, phy)
                 if n > Uint32(0):
                     self._eco_set(slab, self.eco_y_off, s,
@@ -2333,11 +2387,11 @@ class SM90GCMoERoleKernel:
         """
         q = self._eco_s(slab, self.eco_quota_off, s)
         e = self._eco_s(slab, self.eco_phy_off, s)
-        nc = self._eco_ncopies(base, e)
+        nc = self._plan_ncopies(base, slab, e)
         start = Uint32(0)
         for k in cutlass.range_constexpr(self.eco_max_copies):
             if Uint32(k) < nc:
-                c = self._eco_slot_of(base, e, k)
+                c = self._plan_slot(base, slab, e, k)
                 if c < s:
                     start = start + self._eco_s(slab, self.eco_quota_off, c)
         self._field(base, 'eco_quota', Uint32)[s] = q
