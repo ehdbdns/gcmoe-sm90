@@ -1,0 +1,100 @@
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] For more detailed error information, run with CUDA_LOG_FILE=stderr
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] 
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] Traceback (most recent call last):
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 478, in capture
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     forward_fn(CUDAGraphMode.NONE)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 738, in forward_fn
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     model_output = model(**model_inputs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                    ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1778, in _wrapped_call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return self._call_impl(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1789, in _call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return forward_call(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/model_executor/models/deepseek_v2.py", line 1971, in forward
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     hidden_states = self.model(
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                     ^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1778, in _wrapped_call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return self._call_impl(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1789, in _call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return forward_call(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/models/deepseek_v32/nvidia/model.py", line 293, in forward
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1778, in _wrapped_call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return self._call_impl(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1789, in _call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return forward_call(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/models/deepseek_v32/nvidia/model.py", line 165, in forward
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     hidden_states = self.mlp(hidden_states)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                     ^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1778, in _wrapped_call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return self._call_impl(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1789, in _call_impl
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return forward_call(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/bs64-natureal-64a9564-one/repo/scripts/sm100/glm53_decode_worker.py", line 240, in invoke
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     fp8_fp4_gc_moe(
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/gc/__init__.py", line 256, in fp8_fp4_gc_moe
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     launch(y, l1_weights, l2_weights, sym_buffer, shared_l1_weights,
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/apis/gc_moe.py", line 258, in fp8_fp4_gc_moe
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     launch_gc_moe(config, y, l1_weights, l2_weights, call_buffer,
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py", line 1155, in launch_gc_moe
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     context.launch(binaries, arguments)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/runtime/gc_moe.py", line 203, in locked
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return function(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/runtime/gc_moe.py", line 457, in launch
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     graph = _ChildGraph(self, binaries, args)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/runtime/gc_moe.py", line 308, in __init__
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     self.instantiate()
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/runtime/gc_moe.py", line 321, in instantiate
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     self.executable = _ok(cu.cuGraphInstantiate(self.graph, 0))
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/formal.b64-G8J29YNH/results/upstream/gc_moe/runtime/gc_moe.py", line 25, in _ok
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     raise RuntimeError(f"CUDA driver call failed: {result[0]}")
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] RuntimeError: CUDA driver call failed: <CUresult.CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: 900>
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] 
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] During handling of the above exception, another exception occurred:
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] 
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] Traceback (most recent call last):
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/executor/multiproc_executor.py", line 1050, in _execute_worker_rpc
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     output = func(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]              ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/tracing/otel.py", line 175, in sync_wrapper
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return func(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu_worker.py", line 883, in compile_or_warm_up_model
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     cuda_graph_memory_bytes = self.model_runner.capture_model()
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return func(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/model_runner.py", line 1049, in capture_model
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     self.cudagraph_manager.capture(
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 749, in capture
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     super().capture(create_forward_fn, progress_bar_desc)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     return func(*args, **kwargs)
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]            ^^^^^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/vllm/v1/worker/gpu/cudagraph_utils.py", line 475, in capture
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     with torch.cuda.graph(
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]          ^^^^^^^^^^^^^^^^^
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/cuda/graphs.py", line 477, in __exit__
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     self.cuda_graph.capture_end()
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]   File "/data0/home/admin/workspace/glm53-work/glm53-runtime-qgmxfwva/venv/lib/python3.12/site-packages/torch/cuda/graphs.py", line 169, in capture_end
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058]     super().capture_end()
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] torch.AcceleratorError: CUDA error: operation failed due to a previous error during capture
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] Search for `cudaErrorStreamCaptureInvalidated' in [URL] for more information.
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] For more detailed error information, run with CUDA_LOG_FILE=stderr
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] 
+(Worker_TP6_EP6 pid=3354583) ERROR 11-30 20:00:05 [multiproc_executor.py:1058] 
+(MainProcess pid=3319094) WARNING 11-30 20:00:10 [multiproc_executor.py:486] [shutdown] Executor: workers still running after grace period; sending SIGTERM count=8
+2026-11-30T20:00:14+08:00 released eco8
