@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 ARMS = ("vanilla", "rr", "eco")
+SUMMARY_FIVE = os.getenv("GLM_FIVE_SUMMARY") == "1"
 FAST_GRID = os.getenv("GLM_FAST_GRID") == "1"
 DISPATCH_PAIR = os.getenv("GLM_DISPATCH_PAIR") == "1"
 COUNT_FIRST = os.getenv("GLM_COUNT_FIRST") == "1"
@@ -40,6 +41,10 @@ if PORT_PAIR:
     if not (SELF_ROUTE and FAST_GRID) or CANONICAL_PAIR:
         raise ValueError("isolated ports need the historical ECO8 route banks")
     PAIR_ARMS = ("eco8_combine", "eco8_fused_plan")
+if SUMMARY_FIVE:
+    if not FAST_GRID or SELF_ROUTE or PORT_PAIR or os.getenv("GLM_GRID_SOURCE") != "128":
+        raise ValueError("the five-arm summary requires a fresh BS128 fast-grid cohort")
+    PAIR_ARMS = ("vanilla", "rr", "rr8", "eco8_upstream", "eco8_combine")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in ((64, 128, 256) if FAST_GRID else (32, 64, 128)):
@@ -59,6 +64,8 @@ if COMPACT_B128 or (FAST_GRID and OFFLOAD_GIB):
 SLOT_PRICE = (249, 89)
 NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
+if SUMMARY_FIVE:
+    SLOT_BUDGETS.update(rr8=8, eco8_upstream=8, eco8_combine=8)
 if PEAK_TWO:
     SLOT_BUDGETS[PAIR_ARMS[0]] = 8
 if PORT_PAIR:
@@ -181,6 +188,12 @@ def validate_refit_setup(arm, setup, native_setup=None):
     from glm53_price import NEW
 
     eco = arm.startswith("eco")
+    if SUMMARY_FIVE and arm == "eco8_upstream":
+        from glm53_natureal import verify_setup
+        verify_setup(setup, block_m=BLOCK_M)
+        if native_setup and [r["gpu"] for r in setup] != [r["gpu"] for r in native_setup]:
+            raise ValueError("upstream GPU order differs")
+        return
     slots = 32 + SLOT_BUDGETS[arm] if os.getenv("GLM_SLOT_BUDGETS") == "1" else (32 if arm == "vanilla" else 36)
     roles = [[2, 1, 136], [1, 0, 11 if eco else 12]]
     if eco:
@@ -196,9 +209,11 @@ def validate_refit_setup(arm, setup, native_setup=None):
         raise ValueError(f"{arm}: expected eight current and eight reference ranks")
     for rank, worker in enumerate(setup):
         expected = dict(rank=rank, slots=slots,
-                        block_m=BLOCK_M, trace_level=2, dispatch_sms=12, compute_sms=136, roles=roles,
+                        block_m=BLOCK_M, trace_level=1 if SUMMARY_FIVE else 2, dispatch_sms=12, compute_sms=136, roles=roles,
                         eco_unit=[BLOCK_M, *(SLOT_PRICE if os.getenv("GLM_GRID_SOURCE") else NEW), 1, 6, 0] if eco else None)
-        if PORT_PAIR:
+        if SUMMARY_FIVE:
+            expected["trace_capacity"] = 0
+        if PORT_PAIR or (SUMMARY_FIVE and eco):
             expected.update(eager_combine=arm == "eco8_combine", fused_dispatch=arm == "eco8_fused_plan")
         if COUNT_FIRST:
             expected["count_first_active"] = True
@@ -237,7 +252,7 @@ def arm_run(root, arm):
         if actual != expected:
             raise ValueError(f"GPU rank order differs from the completed vanilla arm: {actual}")
     os.environ.update(
-        GLM_ARM="eco" if arm.startswith("eco") else arm,
+        GLM_ARM="eco" if arm.startswith("eco") else "rr" if arm == "rr8" else arm,
         GLM_ARM_LABEL=arm,
         GLM_RUN=str(root),
         GC_MOE_MATRIX_ARM="vanilla" if arm == "vanilla" else "consumer",
@@ -249,7 +264,7 @@ def arm_run(root, arm):
     if len(prompts) != BS or len(set(map(tuple, prompts))) != BS:
         raise ValueError("incorrect number of independent prompts")
     folder = root / arm
-    (folder / "perfetto").mkdir(parents=True)
+    (folder if SUMMARY_FIVE else folder / "perfetto").mkdir(parents=True)
     llm = LLM(
         model=str(root / "model"),
         tokenizer=os.environ["GLM_MODEL"],
@@ -305,7 +320,7 @@ def arm_run(root, arm):
                                     else "native_shared_first"), segment_steps=SEGMENT_STEPS)
     if os.getenv("GLM_RAW_NATUREAL") == "1":
         from glm53_natureal import verify_setup
-        verify_setup(result["setup"])
+        verify_setup(result["setup"], block_m=BLOCK_M)
         result["start_policy"] = "upstream_role_graph"
     elif FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
@@ -405,14 +420,14 @@ def arm_run(root, arm):
                 check_segment_memory(segment)
                 rpc("glm_segment_resume", phase)
                 t += time.monotonic() - paused
-            sample = phase == "measure" and i == 1
+            sample = not SUMMARY_FIVE and phase == "measure" and i == 1
             if sample:
                 rpc("glm_profile", True)
             if step(collect=not PERFORMANCE_PAIR or (FAST_GRID and (arm == "vanilla" or SEGMENT_STEPS == 500))) != BS:
                 raise ValueError(f"{phase} step {i + 1} is not a full decode batch")
             if os.getenv("GLM_RAW_NATUREAL") == "1" and phase == "stats" and i == 0:
                 probe = rpc("glm_check_upstream")
-                if not np.all(np.array([r["tokens"] for r in probe]).sum(0) == 4096):
+                if not np.all(np.array([r["tokens"] for r in probe]).sum(0) == BS * 8):
                     raise ValueError("first upstream replay lost routes")
             if (COUNT_FIRST or ORDERED_START) and phase == "stats" and i == 0:
                 probe = rpc("glm_check_start")
@@ -531,7 +546,9 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             paired, kv_modes = audit_cohort(arm, data, native)
             pairing = {"full_native_match": paired}
         counts = np.stack([load(root, arm, "measure", r, "counts") for r in range(8)], axis=2)
-        clocks = np.stack([load(root, arm, "measure", r, "clocks") for r in range(8)], axis=2)
+        hydro = SUMMARY_FIVE and arm == "eco8_upstream"
+        if not hydro:
+            clocks = np.stack([load(root, arm, "measure", r, "clocks") for r in range(8)], axis=2)
         bm_values = {x["block_m"] for x in data["setup"]}
         width = 32 if arm == "vanilla" else plan_rows.shape[1] // 8
         if FAST_GRID:
@@ -555,9 +572,21 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         t = counts.sum(-1)
         m = ((counts + bm - 1) // bm).sum(-1)
         a = (counts > 0).sum(-1)
-        start = clocks[:, :, :, 0].copy()
-        for k in [1, 15] if arm.startswith("eco") else [1]:
-            start = np.minimum(start, clocks[:, :, :, k])
+        if hydro:
+            from glm53_natureal import rank_span, CLOCK_MASK
+            ticks = np.stack([load(root, arm, "measure", r, "ticks") for r in range(8)], axis=2)
+            span = rank_span(ticks) * 1000
+            marks = np.stack([load(root, arm, "measure", r, "routed_ticks") for r in range(8)], axis=2)
+            if marks.shape != (1000, 75, 8, 2) or ticks.shape != (1000, 75, 8, 4) or np.any(marks[t > 0] == 0):
+                raise ValueError("missing Hydro summary clocks")
+            u = marks.view(np.uint32).astype(np.int64)
+            routed = np.where(t > 0, (u[..., 1] - (CLOCK_MASK - u[..., 0])) & CLOCK_MASK, 0)
+        else:
+            starts = [0, 1, 15] if arm.startswith("eco") else [0, 1]
+            entries = clocks[..., starts]
+            if SUMMARY_FIVE and np.any(entries <= 0):
+                raise ValueError("missing role entry timestamp")
+            start = entries.min(-1)
         gate = None
         if COUNT_FIRST:
             from glm53_count_first import summarize
@@ -572,8 +601,11 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 raise ValueError("incomplete ordered-start measurements")
             start_order = check_order(clocks, gate, fail=False)
             start = np.minimum(start, gate)
-        span = clocks[:, :, :, 13] - start
-        if not np.all(t.sum(-1) == BS * 8) or np.any(start <= 0) or np.any(span <= 0):
+        if not hydro:
+            span = clocks[:, :, :, 13] - start
+            if np.any(start <= 0):
+                raise ValueError("invalid role entry")
+        if not np.all(t.sum(-1) == BS * 8) or np.any(span <= 0):
             raise ValueError("invalid graph timing or incomplete dispatch")
         row = {
             "arm": arm,
@@ -612,32 +644,36 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             row.update(min_spare_kv_blocks=min(r["available_blocks"]-r["required_blocks"] for r in memory),
                        min_free_gib_after_prefill=min(r["free_bytes"] for r in memory)/2**30)
         if arm.startswith("eco"):
-            score = clocks[:, :, :, 19]
-            if os.getenv("GLM_GRID_SOURCE"):
+            if hydro:
+                prices = {tuple(w["unit"]) for w in data["setup"]}
+                if len(prices) != 1:
+                    raise ValueError("inconsistent upstream cost coefficients")
+                _, wb, wa, *_ = prices.pop()
+                score = t + wb * m + wa * a
+                row.update(wb=wb, wa=wa)
+            else:
+                score = clocks[:, :, :, 19]
+            if not hydro and os.getenv("GLM_GRID_SOURCE"):
                 wb, wa = SLOT_PRICE
                 if not PERFORMANCE_PAIR or PEAK_TWO or FAST_GRID:
                     np.testing.assert_array_equal(score, t + wb * m + wa * a)
                 row.update(wb=wb, wa=wa, slack=bm + wb + wa)
-            routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
-            accepted, offered = (clocks[:, :, :, k] for k in (17, 18))
-            if (
-                np.any(routed[t > 0] <= 0)
-                or np.any(score.sum(-1) <= 0)
-                or np.any(accepted < 0)
-                or np.any(accepted > offered)
-                or np.any(accepted != accepted[:, :, :1])
-                or np.any(offered != offered[:, :, :1])
-            ):
-                raise ValueError("invalid ECO clocks or replica auction counters")
+            if not hydro:
+                routed = np.where(t > 0, clocks[:, :, :, 7] - clocks[:, :, :, 4], 0)
+                accepted, offered = (clocks[:, :, :, k] for k in (17, 18))
+                if (np.any(accepted < 0) or np.any(accepted > offered)
+                        or np.any(accepted != accepted[:, :, :1]) or np.any(offered != offered[:, :, :1])):
+                    raise ValueError("invalid auction counters")
+                row.update(accepted_per_call=accepted[:, :, 0].mean(), accepted=int(accepted[:, :, 0].sum()),
+                           offered=int(offered[:, :, 0].sum()), zero_accept_calls=int((accepted[:, :, 0] == 0).sum()))
+                row["accept_pct"] = 100 * row["accepted"] / row["offered"] if row["offered"] else None
+            if np.any(routed[t > 0] <= 0) or np.any(score.sum(-1) <= 0) or (SUMMARY_FIVE and np.any(routed > span)):
+                raise ValueError("invalid routed cost or timestamp span")
             row.update(
                 routed_mae_pp=100
                 * np.abs(
                     score / score.sum(-1, keepdims=True) - routed / routed.sum(-1, keepdims=True)
                 ).mean(),
-                accepted_per_call=accepted[:, :, 0].mean(),
-                accepted=int(accepted[:, :, 0].sum()),
-                offered=int(offered[:, :, 0].sum()),
-                zero_accept_calls=int((accepted[:, :, 0] == 0).sum()),
             )
             if os.getenv("GLM_GRID_SOURCE"):
                 predicted = score == score.max(-1, keepdims=True)
@@ -646,8 +682,13 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 gap = routed.max(-1, keepdims=True) - routed
                 row["routed_top2_pct"] = 100 * (tied_weight * (routed >= second)).sum(-1).mean()
                 row["routed_slowest_gap_us"] = (tied_weight * gap).sum(-1).mean() / 1000
-            row["accept_pct"] = 100 * row["accepted"] / row["offered"] if row["offered"] else None
-        if PERFORMANCE_PAIR:
+        if SUMMARY_FIVE:
+            row.update(trace_level=1, endpoint="combine_warp_exit", planner="Hydro" if hydro else
+                       "auction" if arm.startswith("eco") else None)
+            if arm == "eco8_combine":
+                from glm53_peak_repair import repair_totals
+                row.update(repair_totals(root / arm))
+        if PERFORMANCE_PAIR and not SUMMARY_FIVE:
             from glm53_launch_compare import phase_summary
             from glm53_split_index import sample_times
             phases[arm] = phase_summary(clocks, arm.startswith("eco"), gate)
@@ -669,7 +710,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
                 phases[arm].update(routed_balance(routed), **launch_metrics(clocks))
                 row.update(repair_totals(root / arm))
         summaries.append(row)
-    if PERFORMANCE_PAIR:
+    if PERFORMANCE_PAIR and not SUMMARY_FIVE:
         if not FAST_GRID and tuple(arms) != PAIR_ARMS:
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
@@ -684,6 +725,8 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             if CANONICAL_PAIR:
                 row["vs_paired_eco8_pct"] = 100 * (row["moe_us"] / refs["eco8"] - 1)
         if FAST_GRID:
+            if SUMMARY_FIVE and "rr8" in refs:
+                row["vs_rr8_pct"] = 100 * (row["moe_us"] / refs["rr8"] - 1)
             row["segment_steps"] = SEGMENT_STEPS
             row["vs_native_pct"] = 100 * (row["moe_us"]/refs["vanilla"]-1)
             if "rr" in refs:
@@ -736,6 +779,13 @@ if __name__ == "__main__":
         prepare(root, Path(os.environ["GLM_MODEL"]))
     elif args.action == "plan":
         plan(root, args.extra)
+    elif args.action == "report" and SUMMARY_FIVE:
+        completed = tuple(a for a in PAIR_ARMS if (root / a / "result.json").is_file())
+        if not completed or completed[0] != "vanilla":
+            raise ValueError("missing native arm and reference banks")
+        reduce(root, completed)
+        if completed != PAIR_ARMS:
+            raise SystemExit(f"incomplete five-arm cohort: {completed}")
     elif args.action == "report" and PERFORMANCE_PAIR:
         measured = (tuple(a for a in PAIR_ARMS if (root / a / "result.json").is_file())
                     if FAST_GRID else PAIR_ARMS)

@@ -43,6 +43,7 @@ DIGEST
 echo "[prepare] each arm keeps its own live vLLM KV through both windows"
 df -h "$root"
 raw=${GLM_RAW_NATUREAL:-0}
+five=${GLM_FIVE_SUMMARY:-0}
 if [[ $raw == 1 ]]; then
   [[ ${GLM_FAST_GRID:-0} == 1 && ${GLM_GRID_SOURCE:-} == 64 && -n ${GLM_SELF_ROUTE_REFERENCE:-} && -n $mask ]]
   [[ -z ${GLM_CANONICAL_PAIR:-} && -z ${GLM_CANONICAL_CONTROL:-} ]]
@@ -73,7 +74,16 @@ if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   apply_gc_patch "$root/eco-upstream" shared_prefetch
   apply_gc_patch "$root/eco-upstream" grid_prefetch
-  if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
+  if [[ $five == 1 ]]; then
+    apply_gc_patch "$root/eco-upstream" isolated_ports
+    for tree in upstream eco-upstream; do
+      (cd "$root/$tree" && git apply --no-index "$repo/scripts/sm100/summary_control.patch")
+    done
+    (cd scripts/sm100 && sha256sum -c natureal-64a9564.sha256)
+    mkdir "$root/natureal"
+    tar xzf scripts/sm100/natureal-64a9564.tar.gz -C "$root/natureal"
+    (cd "$root/natureal" && git apply --no-index "$repo/scripts/sm100/summary_natureal.patch")
+  elif [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
     apply_gc_patch "$root/eco-upstream" isolated_ports
   elif [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
     cp -R "$root/eco-upstream" "$root/canonical-upstream"
@@ -194,6 +204,7 @@ else
   "$py" -c 'import gc_moe; from gc_moe.eco.meta_sm100 import build_eco_meta_sm100; from gc_moe.eco.measurement import snapshot'
 fi
 export GC_MOE_SM100_TRACE=2 GC_MOE_ECO_PLAN_DISPATCH=1 GC_MOE_SM100_TRACE_EVENTS=65536
+if [[ $five == 1 ]]; then export GC_MOE_SM100_TRACE=1 GC_MOE_SM100_TRACE_EVENTS=0; fi
 if [[ -n ${GLM_LAUNCH_REFERENCE:-} ]]; then
   [[ ${GLM_ECO_ONLY:-0} == 1 ]] || { echo "launch comparison requires --eco-only" >&2; exit 2; }
   "$py" scripts/sm100/glm53_launch_compare.py "$GLM_LAUNCH_REFERENCE"
@@ -245,6 +256,7 @@ if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
   fi
 elif [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   arms=(vanilla rr eco8)
+  if [[ $five == 1 ]]; then arms=(vanilla rr rr8 eco8_upstream eco8_combine); fi
   "$py" scripts/sm100/glm53_matrix.py prepare "$root"
 elif [[ $performance_pair == 1 ]]; then
   "$py" scripts/sm100/glm53_split_index.py pair-inputs "$root" "$GLM_SPLIT_INDEX_REFERENCE"
@@ -367,7 +379,7 @@ while (( pos < ${#arms[@]} )); do
   arm=${arms[pos]}
   if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then
     extra=$("$py" -c 'import sys; from glm53_matrix import SLOT_BUDGETS; print(SLOT_BUDGETS[sys.argv[1]])' "$arm")
-    if [[ $arm != vanilla && -z ${GLM_SPLIT_INDEX_REFERENCE:-} && -z ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
+    if [[ $arm != vanilla && ( $five != 1 || ! -s $root/placement-extra$extra.npy ) && -z ${GLM_SPLIT_INDEX_REFERENCE:-} && -z ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
   fi
   echo "$(date -Is) $arm model weight readahead"
   "$base" - "$GLM_MODEL" <<'WARM'
@@ -390,45 +402,57 @@ print(f"queued {queued}/{len(files)} shards; vLLM EP weight filter enabled")
 WARM
   acquire
   export CUDA_VISIBLE_DEVICES="$grant"
-  if [[ $arm == vanilla ]]; then
+  if [[ $arm == vanilla && $five == 0 ]]; then
     DG_JIT_PRINT_COMPILER_COMMAND=1 "$py" -u "$repo/scripts/sm100/glm53_probe.py" "$root"
   fi
   echo "$(date -Is) starting $arm $grant"
   code=0
   log="$root/$arm-extra$extra-try$retry.log"
-  arm_upstream="$root/upstream"
-  if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
-  if [[ $arm == eco8_canonical ]]; then
-    arm_upstream="$root/canonical-upstream"
-    export GC_MOE_SM100_SELF_ROUTE=1
-  fi
-  if [[ $arm == eco8_dispatch ]]; then arm_upstream="$root/dispatch-upstream"; fi
-  if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
-    export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
-    if [[ $arm == eco8 || $arm == eco8_canonical ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
-  fi
-  if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
-    case "$arm" in
-      eco8_combine) export GC_MOE_SM100_ECO_PORT=combine ;;
-      eco8_fused_plan) export GC_MOE_SM100_ECO_PORT=dispatch ;;
-      *) exit 2 ;;
-    esac
-    export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1
-  fi
-  if [[ $raw == 1 ]]; then
-    [[ $arm == eco8 ]]
+  # Keep the Natureal environment and its price overrides private to its worker.
+  (
     arm_upstream="$root/upstream"
-    for key in ${!GC_MOE_@}; do
-      case "$key" in GC_MOE_NVCC|GC_MOE_PTXAS|GC_MOE_ECO_CACHE_DIR) ;; *) unset "$key";; esac
-    done
-    export GC_MOE_SELF_ROUTE=1 GC_MOE_ECO_HYDRO=1 GC_MOE_ECO_FUSED_PLAN=1 GC_MOE_ROUTING_WARPS=24
-    export GC_MOE_ECO_COMBINE_COPIES=1 GC_MOE_ECO_R3_EAGER_TMA=1 GC_MOE_ECO_SPLIT_COUNTS=1
-    export GC_MOE_ECO_INTERLEAVE=1 GC_MOE_ECO_OWNER_GATE=1 GC_MOE_ECO_FAST_SCAN=1
-    export GC_MOE_ECO_UNIT_HSPLIT=1 GC_MOE_ECO_UNIT_HORD=1 GC_MOE_ECO_UNIT_HREFINE=0
-    export GC_MOE_ECO_UNIT_HGRAPH=1 GC_MOE_ECO_UNIT_HAUG=4 GC_MOE_ECO_BLOCK_M=32 GC_MOE_LEAN_PROBE=1
-  fi
-  PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
-    "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?
+    if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
+    if [[ $arm == eco8_canonical ]]; then
+      arm_upstream="$root/canonical-upstream"
+      export GC_MOE_SM100_SELF_ROUTE=1
+    fi
+    if [[ $arm == eco8_dispatch ]]; then arm_upstream="$root/dispatch-upstream"; fi
+    if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+      export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
+      if [[ $arm == eco8 || $arm == eco8_canonical ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
+    fi
+    if [[ ${GLM_PORT_PAIR:-0} == 1 ]]; then
+      case "$arm" in
+        eco8_combine) export GC_MOE_SM100_ECO_PORT=combine ;;
+        eco8_fused_plan) export GC_MOE_SM100_ECO_PORT=dispatch ;;
+        *) exit 2 ;;
+      esac
+      export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1
+    fi
+    if [[ $five == 1 && $arm == eco8_combine ]]; then
+      export GC_MOE_SM100_ECO_PORT=combine GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1
+    fi
+    if [[ $raw == 1 || $arm == eco8_upstream ]]; then
+      arm_upstream="$root/upstream"
+      if [[ $five == 1 ]]; then
+        arm_upstream="$root/natureal"
+        export GLM_RAW_NATUREAL=1
+      else
+        [[ $arm == eco8 ]] || exit 2
+      fi
+      for key in ${!GC_MOE_@}; do
+        case "$key" in GC_MOE_NVCC|GC_MOE_PTXAS|GC_MOE_ECO_CACHE_DIR) ;; *) unset "$key";; esac
+      done
+      export GC_MOE_SELF_ROUTE=1 GC_MOE_ECO_HYDRO=1 GC_MOE_ECO_FUSED_PLAN=1 GC_MOE_ROUTING_WARPS=24
+      export GC_MOE_ECO_COMBINE_COPIES=1 GC_MOE_ECO_R3_EAGER_TMA=1 GC_MOE_ECO_SPLIT_COUNTS=1
+      export GC_MOE_ECO_INTERLEAVE=1 GC_MOE_ECO_OWNER_GATE=1 GC_MOE_ECO_FAST_SCAN=1
+      export GC_MOE_ECO_UNIT_HSPLIT=1 GC_MOE_ECO_UNIT_HORD=1 GC_MOE_ECO_UNIT_HREFINE=0
+      export GC_MOE_ECO_UNIT_HGRAPH=1 GC_MOE_ECO_UNIT_HAUG=4 GC_MOE_ECO_BLOCK_M=32 GC_MOE_LEAN_PROBE=1
+      if [[ $five == 1 ]]; then export GC_MOE_ECO_BLOCK_M=64 GC_MOE_SM100_TRACE=1; fi
+    fi
+    PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
+      "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root"
+  ) 2>&1 | tee "$log" || code=$?
   export CUDA_VISIBLE_DEVICES=''
   flock -u 9
   echo "$(date -Is) released $arm"

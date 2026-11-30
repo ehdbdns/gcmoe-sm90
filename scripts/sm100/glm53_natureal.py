@@ -49,6 +49,9 @@ class UpstreamTelemetry:
         self.stats = torch.empty(slots, device="cuda", dtype=torch.int32)
         self.counts = torch.empty((1001, 75, slots), device="cuda", dtype=torch.int32)
         self.ticks = torch.empty((1001, 75, 4), device="cuda", dtype=torch.int32)
+        self.summary = os.getenv("GLM_FIVE_SUMMARY") == "1"
+        if self.summary:
+            self.routed = torch.empty((1001, 75, 2), device="cuda", dtype=torch.int32)
         self.lean = []
         self.calls = {}
         self.captured = set()
@@ -111,6 +114,9 @@ class UpstreamTelemetry:
         # Upstream's probe rows 63, 62, 61; earliest timestamps are complemented.
         marks = torch.stack((self.rows[2, 0], self.rows[1, 0], self.rows[0, 0], self.rows[1, 11]))
         self.ticks[:, layer].index_copy_(0, idx, marks.unsqueeze(0))
+        if self.summary:
+            routed = self.rows[1, 34:36]
+            self.routed[:, layer].index_copy_(0, idx, routed.unsqueeze(0))
         self.counts[:, layer].index_copy_(0, idx, self.stats.unsqueeze(0))
 
     def setup(self, state, ctx, stock_uva):
@@ -119,29 +125,38 @@ class UpstreamTelemetry:
         import gc_moe.runtime.gc_moe as runtime
         from gc_moe.eco.plan import eco_unit_config
 
-        if Path(gc_moe.__file__).resolve().parent != Path(os.environ["GLM_RUN"]).resolve() / "upstream/gc_moe":
+        if Path(gc_moe.__file__).resolve().parent != Path(os.environ["GLM_RUN"]).resolve() / ("natureal/gc_moe" if self.summary else "upstream/gc_moe"):
             raise RuntimeError("worker imported a different GC MoE package")
         return dict(rank=state.rank, slots=state.slots, block_m=state.bm,
                     gpu=str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid),
+                    **({"trace_level": 1, "trace_capacity": 0} if self.summary else {}),
                     kernel_revision=SHA, imported_from=gc_moe.__file__,
                     loaded_roles=sorted({int(role) for role, digest in runtime._LOADED_KERNELS}),
                     dispatch_sms=ctx.dispatch_sms, compute_sms=ctx.compute_sms,
-                    unit=eco_unit_config(8, state.bm, 64, 64), lean_layers=sum(self.lean),
+                    unit=eco_unit_config(8, state.bm, 64, int(os.environ.get("GLM_GRID_SOURCE", "64"))), lean_layers=sum(self.lean),
                     layers=len(self.lean), stock_uva_bytes=stock_uva,
                     prepared_layers=sorted(self.calls), captured_layers=sorted(self.captured),
                     settings={k:v for k,v in os.environ.items() if k.startswith("GC_MOE_")})
 
     def archive(self, folder, rank):
+        if self.summary:
+            np.savez(folder / f"measure-rank{rank}.npz", counts=self.counts[:-1].cpu().numpy(),
+                     ticks=self.ticks[:-1].cpu().numpy(), routed_ticks=self.routed[:-1].cpu().numpy())
+            return
         np.savez_compressed(folder / f"upstream-rank{rank}.npz", counts=self.counts[:-1].cpu().numpy(),
                             ticks=self.ticks[:-1].cpu().numpy())
 
 
-def verify_setup(workers):
+def verify_setup(workers, block_m=32):
     if sorted(w["rank"] for w in workers) != list(range(8)):
         raise ValueError("eight distinct workers required")
     for w in workers:
-        if (w["block_m"], w["slots"], w["layers"], w["unit"][-1], w["kernel_revision"]) != (32,40,75,1,SHA):
+        if (w["block_m"], w["slots"], w["layers"], w["unit"][-1], w["kernel_revision"]) != (block_m,40,75,1,SHA):
             raise ValueError(f"upstream setup mismatch on rank {w['rank']}")
+        if block_m == 64 and (w["settings"].get("GC_MOE_LEAN_PROBE") != "1"
+                              or w.get("trace_level") != 1 or w.get("trace_capacity") != 0
+                              or w["dispatch_sms"] != 12 or w["compute_sms"] != 136):
+            raise ValueError("upstream summary probe or SM allocation mismatch")
         layers = list(range(3, 78))
         if w["prepared_layers"] != layers or w["captured_layers"] != layers:
             raise ValueError(f"incomplete full-graph capture on rank {w['rank']}")

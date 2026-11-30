@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from glm53_weights import GlmWeights
-from glm53_matrix import BS, COUNT_FIRST, FAST_GRID, OFFLOAD_GIB, SEGMENT_STEPS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
+from glm53_matrix import BS, COUNT_FIRST, FAST_GRID, SUMMARY_FIVE, OFFLOAD_GIB, SEGMENT_STEPS, ORDERED_START, PEAK_TWO, PERFORMANCE_PAIR, SHARED_PREFETCH, SOURCE
 
 RAW_UPSTREAM = os.getenv("GLM_RAW_NATUREAL") == "1"
 ROOT = Path(os.environ["GLM_RUN"])
@@ -18,7 +18,7 @@ ARM = os.environ["GLM_ARM"]
 LABEL = os.getenv("GLM_ARM_LABEL", ARM)
 MODEL = Path(os.environ["GLM_MODEL"])
 LAYERS = tuple(range(3, 78))
-SAMPLE = (8, 20, 32)
+SAMPLE = () if SUMMARY_FIVE else (8, 20, 32)
 STEPS = 1000
 STATE = None
 
@@ -84,8 +84,8 @@ class Decode:
         if dist.get_world_size(self.group) != 8 or torch.cuda.get_device_capability()[0] != 10:
             raise ValueError("expected eight Blackwell ranks")
         self.buf = get_symm_buffer_for_gc_moe(self.group, p, SOURCE, 8, 6144, 2048, 1, eco=ARM == "eco")
-        if not RAW_UPSTREAM and self.buf.trace_level != 2:
-            raise ValueError("formal GLM cohort requires trace 2")
+        if not RAW_UPSTREAM and self.buf.trace_level != (1 if SUMMARY_FIVE else 2):
+            raise ValueError("formal GLM cohort trace level mismatch")
         self.bm = get_block_m_for_gc_moe(
             8, 256 if ARM == "eco" else p, self.buf.num_max_tokens_per_rank, SOURCE, 8
         )
@@ -112,12 +112,18 @@ class Decode:
             if RAW_UPSTREAM:
                 row = self.plan[layer - 3]
                 self.maps[layer] = self.upstream.prepare(row)
+            elif SUMMARY_FIVE and self.plan is not None:
+                # All RR/ECO arms replay the native statistics and measurement banks.
+                # Their fitted placement already exists before model load.
+                row, inv, ct = slot_tables(self.plan[layer - 3])
+                if not np.array_equal(row, self.plan[layer - 3]):
+                    raise ValueError("installed layer lost its single-copy prefix")
             self.bank[layer] = self.reader.load_gc(layer, row.reshape(8, -1)[self.rank])
             if ARM != "vanilla" and not RAW_UPSTREAM:
                 self.maps[layer] = [torch.as_tensor(a, device="cuda") for a in (inv, ct)]
             if ARM == "eco" and not RAW_UPSTREAM:
                 initial = eco_meta(row)
-                final = eco_meta(self.plan[layer - 3])
+                final = initial if SUMMARY_FIVE else eco_meta(self.plan[layer - 3])
                 meta = torch.zeros(max(len(initial), len(final)), dtype=torch.int32, device="cuda")
                 meta[: len(initial)].copy_(torch.from_numpy(initial))
                 self.maps[layer] += [meta, torch.zeros(p + 256, dtype=torch.int16, device="cuda")]
@@ -271,6 +277,8 @@ class Decode:
                         self.samples[layer]["count_row_ticks"] = ticks.clone()
                     if ORDERED_START:
                         self.samples[layer]["gate_start_ns"] = gate_start.clone()
+            if SUMMARY_FIVE and torch.cuda.is_current_stream_capturing():
+                self.samples[layer] = True
             if layer == 77:
                 self.pos.add_(self.on)
             if local:
@@ -318,7 +326,7 @@ class GlmWorker:
         from fixed_tokens import install as install_tokens
 
         s = STATE
-        if s is None or set(s.samples) != set(SAMPLE):
+        if s is None or set(s.samples) != set(LAYERS if SUMMARY_FIVE else SAMPLE):
             raise RuntimeError(
                 "GLM hooks did not reach all sampled decoder layers in the captured graph"
             )
@@ -359,11 +367,12 @@ class GlmWorker:
             "compute_sms": ctx.compute_sms,
             "roles": ctx.ep8_roles,
             **({"eager_combine": ctx.last_eager_combine, "fused_dispatch": ctx.last_fused_dispatch}
-               if os.getenv("GLM_PORT_PAIR") else {}),
+               if os.getenv("GLM_PORT_PAIR") or (SUMMARY_FIVE and ARM == "eco") else {}),
             **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
             **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH or (FAST_GRID and ARM == "eco") else {}),
             **({"self_route_active": getattr(ctx, "last_self_route", False)} if os.getenv("GLM_SELF_ROUTE_REFERENCE") else {}),
             "trace_level": s.buf.trace_level,
+            **({"trace_capacity": s.buf.trace_capacity} if SUMMARY_FIVE else {}),
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,
             "gc_load_seconds": s.gc_load_seconds,
@@ -397,7 +406,7 @@ class GlmWorker:
     def glm_begin(self, phase):
         s = STATE
         if ARM != "vanilla":
-            if phase == "measure" and not RAW_UPSTREAM:
+            if phase == "measure" and not RAW_UPSTREAM and not SUMMARY_FIVE:
                 s.place()
             path = ROOT / f"{phase}-reference-{s.rank}.pt"
             ri, rw = torch.load(path, weights_only=True, map_location="cpu", mmap=PERFORMANCE_PAIR)

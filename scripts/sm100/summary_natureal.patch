@@ -1,0 +1,82 @@
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -610,5 +610,6 @@
+         self.gate_backoff = int(__import__('os').environ.get('GC_MOE_GATE_BACKOFF', '0'))
+         # GC_MOE_LEAN_PROBE=1: load-free probes (raw globaltimer, red.max) into ring rows 62/63 (bench --trace-calls)
+-        self.lean_probe = __import__('os').environ.get('GC_MOE_LEAN_PROBE', '0') == '1'
++        self.lean_probe = False  # This measurement tree only collects main-table summary fields.
++        self.summary_probe = __import__('os').environ.get('GC_MOE_LEAN_PROBE', '0') == '1'
+         # GC_MOE_PDL=2: compute CTAs trigger the programmatic finalize edge right after init (runtime adds the edge)
+         self.pdl_early = __import__('os').environ.get('GC_MOE_PDL', '0') == '2'
+@@ -1068,5 +1069,5 @@
+         """GC_MOE_LEAN_PROBE: no loads. red.max of raw globaltimer low 32 bits (or its complement for
+         earliest) into ring row 63 field `field`; the bench rebases on field 0 (earliest CTA start)."""
+-        if cutlass.const_expr(self.lean_probe):
++        if cutlass.const_expr(self.summary_probe):
+             t = Uint32(read_globaltimer())
+             if cutlass.const_expr(earliest):
+@@ -1078,5 +1079,5 @@
+     def _lean2(self, signals: cute.Tensor, field, earliest: cutlass.Constexpr) -> None:
+         """GC_MOE_LEAN_PROBE row 62 (role2/role3/pull timeline), same encoding as _lean."""
+-        if cutlass.const_expr(self.lean_probe):
++        if cutlass.const_expr(self.summary_probe):
+             t = Uint32(read_globaltimer())
+             if cutlass.const_expr(earliest):
+@@ -2534,8 +2535,7 @@
+                     scan_bmap = cute.recast_ptr(
+                         dispatch_smem.allocate(self.local_experts * scan_bwords * 4, 16), dtype=Uint32)
+-                if cutlass.const_expr(self.lean_probe):
++                if cutlass.const_expr(self.summary_probe):
+                     if tid == Uint32(0):
+                         self._lean(signals, 0, True)
+-                        self._lean(signals, 2, False)
+                 if cutlass.const_expr(self.eco_dedicated_plan):
+                     if Uint32(block) == Uint32(self.scan_sms):
+@@ -5349,8 +5349,7 @@
+                     prefetch_tensormap(tensor_map_20.iterator)
+                     prefetch_tensormap(tensor_map_21.iterator)
+-            if cutlass.const_expr(self.lean_probe):
++            if cutlass.const_expr(self.summary_probe):
+                 if physical_warp == 0 and elect_one_sync():
+                     self._lean2(signals, 0, True)
+-                    self._lean2(signals, 2, False)
+             smem = cutlass.utils.SmemAllocator()
+             slab = cute.recast_ptr(
+@@ -5837,4 +5836,7 @@
+                             cute.arch.mbarrier_wait(data_full + data_stage,
+                                                     data_phase)
++                            if cutlass.const_expr(self.summary_probe):
++                                if k_block == 0 and task_phase == Uint32(GCBlockPhase.Linear1) and elect_one_sync():
++                                    self._lean2(signals, 34, True)
+                             if cutlass.const_expr(self.shared_dwdbg):
+                                 # [20]=total K-block data wait (ns), [22]=wait count:
+@@ -6312,4 +6314,7 @@
+                             if physical_warp == 4 and elect_one_sync():
+                                 self._lean(signals, 13, False)
++                    if cutlass.const_expr(self.summary_probe):
++                        if task_phase == Uint32(GCBlockPhase.Linear2) and physical_warp == 4 and elect_one_sync():
++                            self._lean2(signals, 35, False)
+                     is_w1_release = task_phase == Uint32(GCBlockPhase.Linear1)
+                     if cutlass.const_expr(self.shared_experts > 0):
+@@ -6404,10 +6409,7 @@
+                                     combine_smem, combine_bars, ready_epoch,
+                                     tensor_maps)
+-            if cutlass.const_expr(self.lean_probe):
+-                if elect_one_sync():
+-                    if physical_warp < 4:
+-                        self._lean2(signals, 10, False)
+-                    else:
+-                        self._lean2(signals, 11, False)
++            if cutlass.const_expr(self.summary_probe):
++                if physical_warp >= 4 and elect_one_sync():
++                    self._lean2(signals, 11, False)
+
+     @cute.jit
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -136,4 +136,5 @@
+ #if ECO_PLAN_PROBE
+ __device__ __forceinline__ void plan_probe(uint8_t* buffer, const uint32_t& field, const bool& earliest) {
++    if (field != 0) return;  // Only plan entry is part of the five-arm summary.
+     uint32_t t;
+     asm volatile("mov.u32 %0, %%globaltimer_lo;" : "=r"(t));

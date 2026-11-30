@@ -75,7 +75,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["eco8_combine", "eco8_fused_plan"] and os.getenv("GLM_PORT_PAIR") == "1")
+        if ((arms == ["vanilla", "rr", "rr8", "eco8_upstream", "eco8_combine"] and os.getenv("GLM_FIVE_SUMMARY") == "1")
+                or (arms == ["eco8_combine", "eco8_fused_plan"] and os.getenv("GLM_PORT_PAIR") == "1")
                 or (arms == ["eco8", "eco8_canonical"] and os.getenv("GLM_CANONICAL_PAIR") == "1")
                 or (arms == ["eco8"] and os.getenv("GLM_SELF_ROUTE_REFERENCE"))
                 or (arms == ["vanilla", "rr", "eco8"] and os.getenv("GLM_FAST_GRID") == "1")

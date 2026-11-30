@@ -1,0 +1,9 @@
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -2403,5 +2403,5 @@
+                 if cutlass.const_expr(self.trace_offset):
+                     if elect_one_sync():
+-                        tma_store_wait_0()
++                        # Summary ends at combine-warp exit, as in Natureal LEAN_PROBE.
+                         self._measurement(signals, 13, read_globaltimer(), False)
+             if cutlass.const_expr(self.eco_trace):
