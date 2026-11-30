@@ -1,6 +1,6 @@
 # SM90 执行者对接
 
-当前任务为 H20 EP8、BS256 的粗粒度 ECO 与细粒度 ECO 两臂。[执行任务书](SM90_BS256_FINE_AUCTION.md)
+当前任务为 H20 EP8 每卡 BS64 的 ECO8 静态副本表开关两臂。[执行任务书](SM90_H20_STATIC_REPLICA_PAIR.md)
 
 ## SM90 共享用卡
 
