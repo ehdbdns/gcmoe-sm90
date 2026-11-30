@@ -1,0 +1,107 @@
+"""Stage the completed BS64 bank and compare one receiver-self-route ECO8 run."""
+import argparse
+import csv
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+
+
+ARCHIVE = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_formal_results/formal.b64-fjrShEpV"
+LAYERS = (8, 20, 32)
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def baseline_rows():
+    with (ARCHIVE / "main.csv").open() as stream:
+        return {row["arm"]: row for row in csv.DictReader(stream)}
+
+
+def stage(root, source):
+    if root == source or root in source.parents or source in root.parents:
+        raise ValueError("the new job and the private history must be separate")
+    for name in ("main.csv", "revision", "placement-extra8.npy", "vanilla/result.json"):
+        if (source / name).read_bytes() != (ARCHIVE / name).read_bytes():
+            raise ValueError(f"BS64 archive mismatch: {name}")
+    names = ["model", "prompts.json", "tokens.json", "placement-extra8.npy"]
+    names += [f"{phase}-reference-{r}.pt" for phase in ("stats", "measure") for r in range(8)]
+    for name in names:
+        (root / name).symlink_to((source / name).resolve(strict=True))
+    if not (root / "model/config.json").is_file():
+        raise FileNotFoundError("historical model overlay is inaccessible")
+    # The reducer needs the original stream slices and setup, never its GPU run.
+    (root / "vanilla").mkdir()
+    shutil.copyfile(ARCHIVE / "vanilla/result.json", root / "vanilla/result.json")
+
+
+def sample_evidence(root):
+    placement = np.load(root / "placement-extra8.npy", allow_pickle=False).reshape(75, 8, 40)
+    checked = {}
+    for layer in LAYERS:
+        physical = placement[layer - 3]
+        owners = sum(np.bincount(row, minlength=256) > 0 for row in physical)
+        old_ranks = read_json(ARCHIVE / "eco8/perfetto" / f"step0002-layer{layer:02}.ranks.json")
+        checked[layer] = []
+        for rank in range(8):
+            path = root / "eco8/perfetto" / f"step0002-layer{layer:02}-rank{rank}.npz"
+            with np.load(path) as raw:
+                published, indexed, quota_ready = map(int, raw["self_route_ticks"])
+                events = raw["events"].view(np.uint32)
+                pulls = events[events[:, 2] == 10]
+                slots = pulls[:, 6]
+                counts = np.bincount(slots, minlength=40)
+                np.testing.assert_array_equal(counts, raw["counts"])
+                np.testing.assert_array_equal(counts, old_ranks[rank]["slot_counts"])
+                replica = owners[physical[rank]] > 1
+                np.testing.assert_array_equal(counts[replica], raw["quota"][replica])
+                times = (pulls[:, 1].astype(np.int64) << 32) | pulls[:, 0]
+                singles, replicas = times[~replica[slots]], times[replica[slots]]
+                if np.any(times < indexed) or np.any(replicas < quota_ready):
+                    raise ValueError(f"layer {layer} rank {rank}: pull before indices or quota were ready")
+                checked[layer].append({
+                    "rank": rank, "singleton_pulls": len(singles), "replica_pulls": len(replicas),
+                    "local_publish_to_indices_ready_us": (indexed - published) / 1000,
+                    "first_singleton_minus_quota_ready_us": (int(singles.min()) - quota_ready) / 1000 if singles.size else None,
+                    "first_replica_minus_quota_ready_us": (int(replicas.min()) - quota_ready) / 1000 if replicas.size else None,
+                })
+    return checked
+
+
+def report(root):
+    old = read_json(ARCHIVE / "pair-phases.json")["eco8"]
+    new = read_json(root / "pair-phases.json")["eco8"]
+    reference = float(baseline_rows()["eco8"]["moe_us"])
+    with (root / "main.csv").open() as stream:
+        row, = csv.DictReader(stream)
+    if row["arm"] != "eco8" or reference != old["moe_us"] or not np.isclose(float(row["moe_us"]), new["moe_us"]):
+        raise ValueError("inconsistent BS64 candidate or historical reference")
+    coverage = read_json(root / "sampled-pulls.json")["eco8"]
+    if any(coverage[str(layer)] != 4096 for layer in LAYERS):
+        raise ValueError("incomplete sampled route coverage")
+    keys = ("moe_us", "slow_rank_dispatch_to_first_pull_us", "slow_rank_to_routed_us",
+            "slow_rank_routed_us", "slow_rank_tail_us", "peak_routed_us", "plan_rank_mean_us")
+    windows = np.asarray(new["moe_us_by_50_steps"]) - old["moe_us_by_50_steps"]
+    if windows.shape != (20,):
+        raise ValueError("expected twenty 50-step windows")
+    comparison = {
+        "baseline_archive": ARCHIVE.name, "baseline_commit": "7459b68ccf6559d79beb3d0e7ec3e9cec6bc56a3",
+        "baseline": {k: old[k] for k in keys}, "self_route": {k: new[k] for k in keys},
+        "candidate_minus_historical_us": {k: new[k] - old[k] for k in keys},
+        "moe_change_pct": 100 * (new["moe_us"] / reference - 1),
+        "faster_windows": int((windows < 0).sum()), "window_delta_us": windows.tolist(),
+        "sampled_unique_pulls": coverage, "sampled_ranks": sample_evidence(root),
+    }
+    (root / "self-route-comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("stage",))
+    parser.add_argument("root", type=Path)
+    parser.add_argument("source", type=Path)
+    args = parser.parse_args()
+    stage(args.root.resolve(), args.source.resolve())

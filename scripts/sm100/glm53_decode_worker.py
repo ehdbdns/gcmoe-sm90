@@ -337,6 +337,7 @@ class GlmWorker:
             "roles": ctx.ep8_roles,
             **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
             **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH or (FAST_GRID and ARM == "eco") else {}),
+            **({"self_route_active": ctx.last_self_route} if os.getenv("GLM_SELF_ROUTE_REFERENCE") else {}),
             "trace_level": s.buf.trace_level,
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,

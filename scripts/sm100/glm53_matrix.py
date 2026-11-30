@@ -25,10 +25,11 @@ if COUNT_FIRST:
     if not (SHARED_PREFETCH and PEAK_TWO) or ORDERED_START:
         raise ValueError("count-first requires the concurrent prefetch ECO8 base")
     PAIR_ARMS = ("eco8_count_first",)
+SELF_ROUTE = bool(os.getenv("GLM_SELF_ROUTE_REFERENCE"))
 if FAST_GRID:
     if PEAK_TWO or DISPATCH_PAIR or SHARED_PREFETCH or ORDERED_START or COUNT_FIRST:
         raise ValueError("select the three-arm grid independently of historical single-arm modes")
-    PAIR_ARMS = ("vanilla", "rr", "eco8")
+    PAIR_ARMS = ("eco8",) if SELF_ROUTE else ("vanilla", "rr", "eco8")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in ((64, 128, 256) if FAST_GRID else (32, 64, 128)):
@@ -287,6 +288,8 @@ def arm_run(root, arm):
     if FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
+        if SELF_ROUTE and (arm != "eco8" or not all(w.get("self_route_active") for w in result["setup"])):
+            raise ValueError("the measured ECO8 graph must use receiver self-route on every rank")
     if PERFORMANCE_PAIR:
         result["fairness_audit"] = "skipped"
         (folder / "setup.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -641,7 +644,12 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             raise ValueError("unexpected performance-pair schedule")
         (root / "pair-phases.json").write_text(json.dumps(phases, indent=2) + "\n")
     refs = {r["arm"]: r["moe_us"] for r in summaries} if FAST_GRID else {}
+    if SELF_ROUTE:
+        from glm53_self_route import baseline_rows
+        refs.update({k: float(v["moe_us"]) for k, v in baseline_rows().items() if k in ("vanilla", "rr")})
     for row in summaries:
+        if SELF_ROUTE:
+            row.update(self_route=True, comparison_source="historical formal.b64-fjrShEpV")
         if FAST_GRID:
             row["segment_steps"] = SEGMENT_STEPS
             row["vs_native_pct"] = 100 * (row["moe_us"]/refs["vanilla"]-1)
@@ -698,7 +706,7 @@ if __name__ == "__main__":
     elif args.action == "report" and PERFORMANCE_PAIR:
         measured = (tuple(a for a in PAIR_ARMS if (root / a / "result.json").is_file())
                     if FAST_GRID else PAIR_ARMS)
-        if not measured or (FAST_GRID and measured[0] != "vanilla"):
+        if not measured or (FAST_GRID and not SELF_ROUTE and measured[0] != "vanilla"):
             raise ValueError("missing fresh native result")
         reduce(root, measured)
         from eco_trace import export
@@ -708,6 +716,9 @@ if __name__ == "__main__":
         if FAST_GRID and "eco8" in measured:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, ("eco8",), LAYERS)
+            if SELF_ROUTE:
+                from glm53_self_route import report
+                report(root)
         if DISPATCH_PAIR or PEAK_TWO:
             from glm53_split_index import check_dispatch_pair_samples
             check_dispatch_pair_samples(root, PAIR_ARMS, LAYERS)

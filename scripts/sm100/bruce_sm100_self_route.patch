@@ -1,0 +1,494 @@
+diff --git a/gc_moe/eco/eco_unit_kernel.cu b/gc_moe/eco/eco_unit_kernel.cu
+index 887f668..742563b 100644
+--- a/gc_moe/eco/eco_unit_kernel.cu
++++ b/gc_moe/eco/eco_unit_kernel.cu
+@@ -941,6 +941,9 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     plan_sync();
+     if (tid == 0) {
+         __threadfence();
++#if ECO_SELF_ROUTE && OFF_MEASUREMENT
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(measurement[23]));
++#endif
+         st_release_gpu(signals + OFF_ECO_PLAN_READY / 4, epoch + 1);
+         trace_point(buffer, 5);
+         milestone(20);
+@@ -972,6 +975,7 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     }
+ #endif
+ 
++#if !ECO_SELF_ROUTE
+     // Only the 512 planning threads reach this point (index warps exited).
+     // Quotas are already visible locally. Singleton pull continues on role 1.
+     plan_sync();
+@@ -1024,4 +1028,5 @@ eco_plan_kernel(const int* meta, uint8_t* buffer, uint16_t* state, int* stats, c
+     plan_sync();
+     if (tid == 0) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(measurement[23]));
+ #endif
++#endif  // !ECO_SELF_ROUTE
+ }
+diff --git a/gc_moe/eco/measurement.py b/gc_moe/eco/measurement.py
+index 84af74a..393c30e 100644
+--- a/gc_moe/eco/measurement.py
++++ b/gc_moe/eco/measurement.py
+@@ -52,7 +52,8 @@ def snapshot(buf):
+     out = dict(clocks=clocks, counts=counts)
+     if buf.layout.eco:
+         quota = buf.layout.eco_base + ECO_SIGNAL_OFFSETS["eco_quota"] + buf.rank_idx * slots * 4
+-        out["split_index_ticks"] = buf.trace_header[:HEADER * 8].view(torch.int64)[21:24].clone()
++        field = "self_route_ticks" if getattr(buf, "self_route_active", False) else "split_index_ticks"
++        out[field] = buf.trace_header[:HEADER * 8].view(torch.int64)[21:24].clone()
+         out["quota"] = buf.buffer.narrow(0, quota, slots * 4).view(torch.int32).clone()
+     if buf.trace_capacity:
+         start = buf.trace_offset + buf.trace_header.numel()
+diff --git a/gc_moe/eco/plan.py b/gc_moe/eco/plan.py
+index fc09b39..014c7bb 100644
+--- a/gc_moe/eco/plan.py
++++ b/gc_moe/eco/plan.py
+@@ -81,7 +81,7 @@ def _source_digest() -> str:
+ @lru_cache(maxsize=64)
+ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_base: int,
+                      topk_offset: int, topk: int, capacity: int, unit: tuple,
+-                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0) -> bytes:
++                     arch: str = 'sm_103a', trace: bool = False, measurement_offset: int = 0, self_route: bool = False) -> bytes:
+     """Cubin of the plan role (`eco_unit_kernel.cu`, ECO_UNIT_THREADS threads) for one (P, R, E) configuration,
+     buffer layout (`eco_base`: the buffer's ECO region, `GCBufferLayout.eco_base`) and `unit` build (see
+     `eco_unit_config`)."""
+@@ -89,6 +89,7 @@ def compile_eco_plan(num_physical: int, num_ranks: int, num_logical: int, eco_ba
+         raise ValueError('ECO plan needs an even logical expert count, equal ranks <= 64 and <= 2048 slots')
+     staged, ready, ordinals = split_index_offsets(eco_base, num_ranks, num_physical)
+     defines = {
++        "ECO_SELF_ROUTE": int(self_route),
+         "OFF_INDEX_STAGED": staged, "OFF_INDEX_READY": ready, "OFF_ORDINALS": ordinals,
+         "OFF_SOURCE_INDEX": SIGNAL_OFFSETS["size"],
+         'ECO_P': num_physical, 'ECO_R': num_ranks, 'ECO_E': num_logical,
+diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+index 15bf321..489c729 100644
+--- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
+@@ -55,6 +55,8 @@ from ..ptx.ld_st import (
+     atom_add_u64,
+     atom_release_gpu_add_u32,
+     atom_shared_add_u32,
++    shared_min_u32,
++    matching_lanes,
+     atom_sys_add_u64,
+     bulk_zero_shared,
+     ld_acquire_gpu_u32,
+@@ -287,7 +289,7 @@ class GCMoERoleKernel:
+                  routed_weight_linger: bool = False,
+                  eco_logical_experts: int = 0, eco_trace: bool = False,
+                  cta_base: int = 0, trace_offset: int = 0, trace_capacity: int = 0,
+-                 shared_prefetch: bool = False):
++                 shared_prefetch: bool = False, self_route: bool = False):
+         if role_config.role != role or role_config.block_m != block_m:
+             raise ValueError('kernel role/block M differs from its host configuration')
+         math_stages = role_config.num_stages
+@@ -306,6 +308,7 @@ class GCMoERoleKernel:
+         self.role = role
+         self.trace_offset = trace_offset
+         self.trace_capacity = trace_capacity
++        self.self_route = self_route
+         self.shared_prefetch = shared_prefetch
+         # ECO online split: `topk_idx` holds logical experts, every one of the `num_ranks * local_experts`
+         # physical slots serves one logical expert (EcoMeta), single-copy slots go first on every rank and
+@@ -971,88 +974,177 @@ class GCMoERoleKernel:
+                 for pk_iter in cutlass.range(
+                         Uint32(tid), Uint32(self.route_experts),
+                         self.dispatch_warps * 32, unroll_full=True):
+-                    e01 = Uint32(tensor_maps[
+-                        self.eco_copies_words + Uint32(pk_iter) * Uint32(16)])
+-                    # Active copies precede passive entries and -1 padding.
+-                    # A high bit on entry two means exactly one active owner.
+-                    copies_pk[Uint32(pk_iter)] = e01
++                    if cutlass.const_expr(self.self_route):
++                        copies_pk[Uint32(pk_iter)] = Uint32(0xffffffff)
++                    else:
++                        e01 = Uint32(tensor_maps[
++                            self.eco_copies_words + Uint32(pk_iter) * Uint32(16)])
++                        # Active copies precede passive entries and -1 padding.
++                        # A high bit on entry two means exactly one active owner.
++                        copies_pk[Uint32(pk_iter)] = e01
+                 for pl_iter in cutlass.range(
+                         Uint32(tid), Uint32(self.local_experts),
+                         self.dispatch_warps * 32, unroll_full=True):
+                     phy2log_smem[Uint32(pl_iter)] = Uint16(tensor_maps[
+                         self.eco_phy2log_words + rank_idx * Uint32(self.local_experts) +
+                         Uint32(pl_iter)])
+-            for route_iter in cutlass.range(
+-                    route_base, num_tokens, route_stride, unroll_full=True):
+-                route_base = Uint32(route_iter)
+-                route_token = route_base + Uint32(lane // self.topk)
+-                token_topk = route_base * Uint32(self.topk) + Uint32(lane)
+-                if lane < active_route_lanes and route_token < num_tokens:
+-                    expert = routes[token_topk]
+-                    if expert < Uint64(self.route_experts):
+-                        atom_shared_add_u32(expert_token_count + Uint32(expert),
+-                                            Uint32(1))
+-                        if cutlass.const_expr(self.eco):
+-                            # ECO: warm the route's copy list in L2 for the source-index writes below
+-                            prefetch_global_l2(tensor_maps.iterator + self.eco_copies_words + Uint32(expert) * Uint32(16))
+-                cute.arch.sync_warp()
+-            if cutlass.const_expr(self.eco):
+-                if lane == Uint32(0):
+-                    self._eco_trace(signals, 30, 2)
+-            cute.arch.sync_threads()
+-            # ECO: counts and source-slot spans are per logical expert
+-            for expert_iter in cutlass.range(
+-                    Uint32(tid), Uint32(self.route_experts),
+-                    self.dispatch_warps * 32, unroll_full=True):
+-                expert_idx = Uint32(expert_iter)
+-                old_send = atom_add_u64(
+-                    send_ptr + expert_idx * Uint32(2),
+-                    (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx]))
+-                expert_token_count[expert_idx] = Uint32(old_send)
+-            cute.arch.sync_threads()
+-            route_base = Uint32((block * self.dispatch_warps + physical_warp) *
+-                                tokens_per_warp)
+-            for route_iter in cutlass.range(
+-                    route_base, num_tokens, route_stride, unroll_full=True):
+-                route_base = Uint32(route_iter)
+-                route_token = route_base + Uint32(lane // self.topk)
+-                token_topk = route_base * Uint32(self.topk) + Uint32(lane)
+-                if lane < active_route_lanes and route_token < num_tokens:
+-                    expert = routes[token_topk]
+-                    if cutlass.const_expr(self.eco):
++            if cutlass.const_expr(self.self_route):
++                # Each receiver stages one contiguous top-k table per source.
++                # The sender publishes its current input after graph dependencies.
++                epoch_tag = Uint64(parity) + Uint64(1)
++                if block == 0 and tid < self.num_ranks:
++                    dst = mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks)
++                    flag = cute.make_ptr(Uint64, dst + Uint64(self.index_ready) +
++                        Uint64(gen * Uint32(self.num_ranks) + rank_idx) * Uint64(8),
++                        cute.AddressSpace.gmem, assumed_align=8)
++                    if cutlass.const_expr(self.trace_offset != 0):
++                        if tid == 0:
++                            st_global_u64(signals.iterator + self.trace_offset // 4 + 21 * 2, read_globaltimer())
++                    st_release_sys_u64(flag, epoch_tag)
++                cute.arch.sync_threads()
++                if block < self.num_ranks:
++                    src = Uint32(block)
++                    peer = mapped_peer_base(peer_ptrs, src, self.num_ranks)
++                    byte_count = self.num_tokens * self.topk * 8
++                    if tid == 0:
++                        ready = signals.iterator + self.index_ready // 4 + (gen * Uint32(self.num_ranks) + src) * 2
++                        while ld_acquire_sys_u64(ready) != epoch_tag:
++                            pass
++                        topk_ptr = cute.make_ptr(Uint64, peer + Uint64(self.topk_offset_words * 4),
++                                                cute.AddressSpace.gmem, assumed_align=16)
++                        cute.arch.mbarrier_arrive_and_expect_tx(pull_bar, byte_count)
++                        bulk_g2s_1d(pull, topk_ptr, Uint32(byte_count), pull_bar)
++                    cute.arch.mbarrier_wait(pull_bar, Uint32(0))
++                    if tid == 0:
++                        # The source can recycle its top-k input once every receiver
++                        # has its private copy. This join is checked at dispatch exit.
++                        ack = cute.make_ptr(Uint64, peer + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
++                                            Uint64(gen * Uint32(self.local_experts * 8)),
++                                            cute.AddressSpace.gmem, assumed_align=8)
++                        fence_acq_rel_sys()
++                        atom_sys_add_u64(ack, Uint64(1))
++                    peer_routes = cute.recast_ptr(pull, dtype=Uint64)
++                    # One chunk per 32 gate IDs. Counts and their prefixes use
++                    # the otherwise idle pull staging region beyond the 4 KiB IDs.
++                    chunks = self.num_tokens * self.topk // 32
++                    prefixes = pull + byte_count // 4
++                    if tid < self.local_experts:
++                        shared_min_u32(copies_pk + Uint32(phy2log_smem[tid]), Uint32(tid))
++                    for cell in cutlass.range(Uint32(tid), Uint32(chunks * self.local_experts),
++                                              self.dispatch_warps * 32):
++                        prefixes[Uint32(cell)] = Uint32(0)
++                    cute.arch.sync_threads()
++                    steps = chunks // self.dispatch_warps
++                    slots = cute.make_rmem_tensor((steps,), Uint32)
++                    priors = cute.make_rmem_tensor((steps,), Uint32)
++                    for step in cutlass.range_constexpr(steps):
++                        chunk = Uint32(step * self.dispatch_warps) + Uint32(physical_warp)
++                        expert = peer_routes[chunk * Uint32(32) + lane]
++                        slot = Uint32(0xffffffff)
+                         if expert < Uint64(self.route_experts):
+-                            ordinal = atom_shared_add_u32(expert_token_count + Uint32(expert), Uint32(1))
+-                            pair = copies_pk[Uint32(expert)]
+-                            if (pair & Uint32(0x80000000)) != Uint32(0):
+-                                owner = pair & Uint32(0xffff)
+-                                if owner < Uint32(self.num_ranks * self.local_experts):
+-                                    dst = mapped_peer_base(peer_ptrs, owner // Uint32(self.local_experts), self.num_ranks)
+-                                    entry = ((owner % Uint32(self.local_experts) * Uint32(self.num_ranks) +
+-                                              rank_idx) * Uint32(self.capacity) + ordinal)
+-                                    index = cute.make_ptr(Uint32, dst + Uint64(SIGNAL_OFFSETS['size']) +
+-                                                          Uint64(entry) * Uint64(4), cute.AddressSpace.gmem)
+-                                    index[0] = token_topk
+-                            else:
+-                                signals[self.index_ordinals // 4 + token_topk] = ordinal
+-                    elif expert < Uint64(self.num_ranks * self.local_experts):
+-                        dst_rank = Uint32(expert) // Uint32(self.local_experts)
+-                        dst_local = Uint32(expert) % Uint32(self.local_experts)
+-                        slot = atom_shared_add_u32(
+-                            expert_token_count + Uint32(expert), Uint32(1))
+-                        dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
+-                        dst_index = cute.make_ptr(
+-                            Uint32, dst_base + Uint64(SIGNAL_OFFSETS['size']) +
+-                            Uint64(((dst_local * Uint32(self.num_ranks) + rank_idx) *
+-                                    Uint32(self.capacity) +
+-                                    slot) *
+-                                   Uint32(4)), cute.AddressSpace.gmem)
+-                        dst_index[0] = token_topk
+-                cute.arch.sync_warp()
+-            if cutlass.const_expr(self.eco):
+-                if lane == Uint32(0):
+-                    self._eco_trace(signals, 31, 2)
++                            slot = Uint32(copies_pk[Uint32(expert)])
++                        mask = matching_lanes(slot)
++                        prior = Uint32(cute.arch.popc(mask & ((Uint32(1) << lane) - Uint32(1))))
++                        slots[step], priors[step] = slot, prior
++                        if slot < Uint32(self.local_experts) and prior == 0:
++                            prefixes[chunk * Uint32(self.local_experts) + slot] = Uint32(cute.arch.popc(mask))
++                    cute.arch.sync_threads()
++                    if tid < self.local_experts:
++                        total = Uint32(0)
++                        for chunk_index in cutlass.range_constexpr(chunks):
++                            cell = Uint32(chunk_index * self.local_experts) + Uint32(tid)
++                            count = prefixes[cell]
++                            prefixes[cell] = total
++                            total += count
++                        pos = (gen * Uint32(self.local_experts) + Uint32(tid)) * Uint32(self.num_ranks) + src
++                        st_global_u64(signals.iterator + SIGNAL_OFFSETS['expert_recv_count'] // 4 +
++                                      pos * Uint32(2), Uint64(total))
++                    cute.arch.sync_threads()
++                    for step in cutlass.range_constexpr(steps):
++                        slot = slots[step]
++                        if slot < Uint32(self.local_experts):
++                            chunk = Uint32(step * self.dispatch_warps) + Uint32(physical_warp)
++                            ordinal = prefixes[chunk * Uint32(self.local_experts) + slot] + priors[step]
++                            row = (slot * Uint32(self.num_ranks) + src) * Uint32(self.capacity)
++                            source_idx[row + ordinal] = chunk * Uint32(32) + lane
++                if cutlass.const_expr(self.trace_offset != 0):
++                    cute.arch.sync_threads()
++                    if tid == 0:
++                        self._measurement(signals, 22, read_globaltimer(), False)
++            else:
++                for route_iter in cutlass.range(
++                        route_base, num_tokens, route_stride, unroll_full=True):
++                    route_base = Uint32(route_iter)
++                    route_token = route_base + Uint32(lane // self.topk)
++                    token_topk = route_base * Uint32(self.topk) + Uint32(lane)
++                    if lane < active_route_lanes and route_token < num_tokens:
++                        expert = routes[token_topk]
++                        if expert < Uint64(self.route_experts):
++                            atom_shared_add_u32(expert_token_count + Uint32(expert),
++                                                Uint32(1))
++                            if cutlass.const_expr(self.eco):
++                                # ECO: warm the route's copy list in L2 for the source-index writes below
++                                prefetch_global_l2(tensor_maps.iterator + self.eco_copies_words + Uint32(expert) * Uint32(16))
++                    cute.arch.sync_warp()
++                if cutlass.const_expr(self.eco):
++                    if lane == Uint32(0):
++                        self._eco_trace(signals, 30, 2)
++                cute.arch.sync_threads()
++                # ECO: counts and source-slot spans are per logical expert
++                for expert_iter in cutlass.range(
++                        Uint32(tid), Uint32(self.route_experts),
++                        self.dispatch_warps * 32, unroll_full=True):
++                    expert_idx = Uint32(expert_iter)
++                    old_send = atom_add_u64(
++                        send_ptr + expert_idx * Uint32(2),
++                        (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx]))
++                    expert_token_count[expert_idx] = Uint32(old_send)
++                cute.arch.sync_threads()
++                route_base = Uint32((block * self.dispatch_warps + physical_warp) *
++                                    tokens_per_warp)
++                for route_iter in cutlass.range(
++                        route_base, num_tokens, route_stride, unroll_full=True):
++                    route_base = Uint32(route_iter)
++                    route_token = route_base + Uint32(lane // self.topk)
++                    token_topk = route_base * Uint32(self.topk) + Uint32(lane)
++                    if lane < active_route_lanes and route_token < num_tokens:
++                        expert = routes[token_topk]
++                        if cutlass.const_expr(self.eco):
++                            if expert < Uint64(self.route_experts):
++                                ordinal = atom_shared_add_u32(expert_token_count + Uint32(expert), Uint32(1))
++                                pair = copies_pk[Uint32(expert)]
++                                if (pair & Uint32(0x80000000)) != Uint32(0):
++                                    owner = pair & Uint32(0xffff)
++                                    if owner < Uint32(self.num_ranks * self.local_experts):
++                                        dst = mapped_peer_base(peer_ptrs, owner // Uint32(self.local_experts), self.num_ranks)
++                                        entry = ((owner % Uint32(self.local_experts) * Uint32(self.num_ranks) +
++                                                  rank_idx) * Uint32(self.capacity) + ordinal)
++                                        index = cute.make_ptr(Uint32, dst + Uint64(SIGNAL_OFFSETS['size']) +
++                                                              Uint64(entry) * Uint64(4), cute.AddressSpace.gmem)
++                                        index[0] = token_topk
++                                else:
++                                    signals[self.index_ordinals // 4 + token_topk] = ordinal
++                        elif expert < Uint64(self.num_ranks * self.local_experts):
++                            dst_rank = Uint32(expert) // Uint32(self.local_experts)
++                            dst_local = Uint32(expert) % Uint32(self.local_experts)
++                            slot = atom_shared_add_u32(
++                                expert_token_count + Uint32(expert), Uint32(1))
++                            dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
++                            dst_index = cute.make_ptr(
++                                Uint32, dst_base + Uint64(SIGNAL_OFFSETS['size']) +
++                                Uint64(((dst_local * Uint32(self.num_ranks) + rank_idx) *
++                                        Uint32(self.capacity) +
++                                        slot) *
++                                       Uint32(4)), cute.AddressSpace.gmem)
++                            dst_index[0] = token_topk
++                    cute.arch.sync_warp()
++                if cutlass.const_expr(self.eco):
++                    if lane == Uint32(0):
++                        self._eco_trace(signals, 31, 2)
+             grid_sync(signals, Uint32(block), Uint32(tid), self.dispatch_sms, 0)
+-            if cutlass.const_expr(self.eco):
++            if cutlass.const_expr(self.self_route):
++                pass  # The grid acquire imports all locally written rows and counts.
++            elif cutlass.const_expr(self.eco):
+                 # All dispatch CTAs have staged their original per-expert
+                 # ordinals. The plan can now consume them independently of pull.
+                 if block == 0 and tid == 0:
+@@ -1133,10 +1225,11 @@ class GCMoERoleKernel:
+                 eco_num_fixed = Uint32(tensor_maps[self.eco_num_fixed_words + rank_idx])
+                 eco_tag = (eco_epoch // Uint32(2)) % Uint32(3) + Uint32(1)
+                 # Single-copy slot totals: the plan CTA's sums of every source's row, released with eco_counts_ready
+-                if lane == Uint32(0):
+-                    while ld_acquire_gpu_u32(signals.iterator + (self.eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) //
+-                                             4) != eco_epoch + Uint32(1):
+-                        pass
++                if cutlass.const_expr(not self.self_route):
++                    if lane == Uint32(0):
++                        while ld_acquire_gpu_u32(signals.iterator + (self.eco_base + ECO_SIGNAL_OFFSETS['eco_counts_ready']) //
++                                                 4) != eco_epoch + Uint32(1):
++                            pass
+                 cute.arch.sync_warp()
+                 if cutlass.const_expr(self.eco_trace):
+                     if tid == Uint32(0):
+@@ -1147,7 +1240,13 @@ class GCMoERoleKernel:
+                     slot_idx = Uint32(wave * 32) + lane
+                     total = Uint32(0)
+                     if slot_idx < eco_num_fixed:
+-                        total = Uint32(signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_slot_count']) // 4 + slot_idx])
++                        if cutlass.const_expr(self.self_route):
++                            pos = (gen * Uint32(self.local_experts) + slot_idx) * Uint32(self.num_ranks)
++                            for src in cutlass.range_constexpr(self.num_ranks):
++                                total += Uint32(ld_global_u64(signals.iterator + SIGNAL_OFFSETS['expert_recv_count'] // 4 +
++                                                             (pos + Uint32(src)) * Uint32(2)))
++                        else:
++                            total = Uint32(signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_slot_count']) // 4 + slot_idx])
+                     expert_counts[wave] = total
+                     lane_tokens += total
+                 eco_fixed_tokens = cute.arch.warp_redux_sync(lane_tokens, 'add')
+@@ -1195,6 +1294,9 @@ class GCMoERoleKernel:
+             expert_end = Uint32(0)
+             pool_block_offset = Uint32(0)
+             pull_phase = Uint32(0)
++            if cutlass.const_expr(self.self_route):
++                if block < self.num_ranks and physical_warp == 0:
++                    pull_phase = Uint32(1)  # warp 0's barrier completed the peer top-k copy
+             rank_waves = (self.num_ranks + 31) // 32
+             cached_rank_expert = Int32(-1)
+             stored_rank_count = cute.make_rmem_tensor((rank_waves,), Uint32)
+@@ -1226,8 +1328,14 @@ class GCMoERoleKernel:
+                             source_rank = Uint32(wave * 32) + lane
+                             stored_rank_count[wave] = Uint32(0)
+                             if source_rank < Uint32(self.num_ranks):
+-                                stored_rank_count[wave] = self._eco_table_count(
+-                                    signals, gen, source_rank, slot_expert, eco_tag)
++                                if cutlass.const_expr(self.self_route):
++                                    pos = ((gen * Uint32(self.local_experts) + Uint32(current_expert)) *
++                                           Uint32(self.num_ranks) + source_rank)
++                                    stored_rank_count[wave] = Uint32(ld_global_u64(signals.iterator +
++                                        SIGNAL_OFFSETS['expert_recv_count'] // 4 + pos * Uint32(2)))
++                                else:
++                                    stored_rank_count[wave] = self._eco_table_count(
++                                        signals, gen, source_rank, slot_expert, eco_tag)
+                 received = expert_end - expert_start
+                 pull_token = token_idx - expert_start
+                 pool_block = pool_block_offset + pull_token // self.block_m
+@@ -1333,7 +1441,7 @@ class GCMoERoleKernel:
+                                 peel_offset += minimum
+                                 for wave in cutlass.range_constexpr(rank_waves):
+                                     remaining[wave] -= min(remaining[wave], minimum)
+-                if cutlass.const_expr(self.eco):
++                if cutlass.const_expr(self.eco and not self.self_route):
+                     if Uint32(current_expert) >= eco_num_fixed:
+                         bit = Uint64(1) << Uint64(src_rank)
+                         if (acquired_sources & bit) == Uint64(0):
+@@ -1496,6 +1604,10 @@ class GCMoERoleKernel:
+                     total_pool_blocks = cute.arch.warp_redux_sync(own_pool_blocks, 'add')
+                     if lane == Uint32(0):
+                         signals[SIGNAL_OFFSETS['routed_pool_blocks'] // 4] = total_pool_blocks
++            if cutlass.const_expr(self.self_route):
++                if block == 0 and tid == 0:
++                    while ld_acquire_sys_u64(recv_ptr) != Uint64(self.num_ranks):
++                        pass
+             if cutlass.const_expr(self.eco_trace):
+                 if elect_one_sync():
+                     self._eco_trace(signals, 8, 2)
+diff --git a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+index c9535d1..9a352a6 100644
+--- a/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
++++ b/gc_moe/jit_kernels/impls/sm100_fp8_fp4_gc_moe.py
+@@ -638,7 +638,13 @@ def prepare_role_binaries(config, y: torch.Tensor,
+     shared_prefetch = (eco and not _eco_helper and config.shared_experts == 1
+                        and (config.tokens, config.block_m) in ((64, 32), (128, 64), (256, 96))
+                        and os.environ.get('GC_MOE_SM100_SHARED_PREFETCH') == '1')
+-    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, *trace.values())
++    self_route = (eco and not _eco_helper and config.tokens == 64 and config.block_m == 32
++                  and sym_buffer.group.size() == 8 and sym_buffer.num_topk == 8 and eco_logical == 256
++                  and config.local_experts == 40 and dispatch_sms >= 8
++                  and role_configs[0].routing_warps == 8
++                  and role_configs[0].pull_bytes * 8 >= 64 * 8 * 8 + 16 * 40 * 4
++                  and os.environ.get('GC_MOE_SM100_SELF_ROUTE') == '1')
++    plan_key = (eco_logical, unit, _eco_helper, plan_on_dispatch, shared_prefetch, self_route, *trace.values())
+     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
+                        shared_l1_weights, shared_l2_weights, stats,
+                        nvlink_timeout_secs, routed_weight_linger,
+@@ -687,7 +693,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                         role_config=role_configs[index],
+                         combine_geometry=combine_geometry if role == 3 else None,
+                         eco_logical_experts=eco_logical, eco_trace=False,
+-                        shared_prefetch=role == 2 and shared_prefetch, **trace)
++                        shared_prefetch=role == 2 and shared_prefetch, self_route=role == 1 and self_route, **trace)
+                     role_kernels.append(role_kernel)
+                 helper_kernel = None
+                 if _eco_helper:
+@@ -769,7 +775,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                                              layout.eco_base,
+                                              layout.views['topk_idx'].offset, sym_buffer.num_topk,
+                                              sym_buffer.num_max_tokens_per_rank,
+-                                             unit, arch=compiler_target,
++                                             unit, arch=compiler_target, self_route=self_route,
+                                              measurement_offset=trace["trace_offset"]),
+                             0,
+                             ECO_UNIT_THREADS, 1, plan_on_dispatch))
+@@ -837,6 +843,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
+                            clamp_arg, alpha_arg, *map_args),)
+     if eco:
+         # The untimed A/A/B replay checks the role actually bound to each graph.
++        sym_buffer.self_route_active = context.last_self_route = self_route
+         context.last_compute_prefetch = shared_prefetch, prepared.binaries[1].cubin
+     return list(prepared.binaries), arguments
+ 
+diff --git a/gc_moe/ptx/ld_st.py b/gc_moe/ptx/ld_st.py
+index 6071a3f..c960006 100644
+--- a/gc_moe/ptx/ld_st.py
++++ b/gc_moe/ptx/ld_st.py
+@@ -166,6 +166,21 @@ def atom_shared_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None)
+     return Uint32(previous)
+ 
+ 
++@dsl_user_op
++def shared_min_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
++    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
++                    'red.shared.min.u32 [$0], $1;', 'r,r,~{memory}', has_side_effects=True,
++                    asm_dialect=llvm.AsmDialect.AD_ATT)
++
++
++@dsl_user_op
++def matching_lanes(value: Uint32, *, loc=None, ip=None) -> Uint32:
++    mask = llvm.inline_asm(T.i32(), [value.ir_value(loc=loc, ip=ip)],
++                           'match.any.sync.b32 $0, $1, 0xffffffff;', '=r,r',
++                           has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
++    return Uint32(mask)
++
++
+ @dsl_user_op
+ def st_release_sys_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],

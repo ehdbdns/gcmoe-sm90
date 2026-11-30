@@ -231,6 +231,15 @@ def export(folder, prefix, *, check_quota=True):
             span("combine", "combine", clocks[12], finish)
             if eco:
                 span("plan", "ECO plan", clocks[15], clocks[16])
+            if "self_route_ticks" in sample:
+                published, indexed, quota = map(int, sample["self_route_ticks"])
+                if not (eco and clocks[0] <= published <= indexed <= clocks[2]
+                        and clocks[15] <= quota <= clocks[16]):
+                    raise ValueError("invalid receiver index or quota epochs in sampled replay")
+                span("source index", "dispatch to local indices ready", clocks[0], indexed)
+                for label, when in (("local top-k published", published), ("replica quotas ready", quota)):
+                    overview.append(dict(ph="i", s="t", pid=rank, tid="source index",
+                                         name=label, ts=stamp(when), args=common))
             if "split_index_ticks" in sample:
                 staged, replica_begin, replica_end = map(int, sample["split_index_ticks"])
                 if not (eco and clocks[0] <= staged <= replica_begin <= replica_end <= finish
@@ -245,7 +254,7 @@ def export(folder, prefix, *, check_quota=True):
                 if fixed is not None:
                     issued, seen = fixed
                     span("singleton receiver", "counts acquired to first singleton pull", seen, issued)
-                decoded = absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample)
+                decoded = absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample or "self_route_ticks" in sample)
                 overview.extend(dict(event) for event in decoded if event["tid"] == "dispatch counts")
                 detail.extend(decoded)
             ranks.append(dict(**common, slot_counts=counts.tolist(), block_m=bm, active=int((counts > 0).sum()),

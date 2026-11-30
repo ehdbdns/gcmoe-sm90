@@ -64,6 +64,10 @@ if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   apply_gc_patch "$root/eco-upstream" shared_prefetch
   apply_gc_patch "$root/eco-upstream" grid_prefetch
+  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
+    apply_gc_patch "$root/eco-upstream" self_route
+    export GC_MOE_SM100_SELF_ROUTE=1
+  fi
 elif [[ ${GLM_PEAK_TWO:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   if [[ ${GLM_SHARED_PREFETCH:-0} == 1 ]]; then
@@ -210,7 +214,10 @@ export HF_HUB_OFFLINE=1 TORCHINDUCTOR_CACHE_DIR="$root/inductor" PYTHONHASHSEED=
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_DISABLE_REQUEST_ID_RANDOMIZATION=1
 arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
-if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
+if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
+  arms=(eco8)
+  "$py" scripts/sm100/glm53_self_route.py stage "$root" "$GLM_SELF_ROUTE_REFERENCE"
+elif [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   arms=(vanilla rr eco8)
   "$py" scripts/sm100/glm53_matrix.py prepare "$root"
 elif [[ $performance_pair == 1 ]]; then
@@ -281,8 +288,10 @@ print(",".join(native))
 GPU_ORDER
   )
 fi
-if [[ ${GLM_REFIT4:-0} == 1 && $performance_pair != 1 ]]; then
-  if [[ -n ${GLM_GRID_SOURCE:-} ]]; then
+if [[ ${GLM_REFIT4:-0} == 1 && ( $performance_pair != 1 || -n ${GLM_SELF_ROUTE_REFERENCE:-} ) ]]; then
+  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
+    reference=$GLM_SELF_ROUTE_REFERENCE
+  elif [[ -n ${GLM_GRID_SOURCE:-} ]]; then
     reference="$repo/docs/sm100_megamoe/glm53_formal_results/formal.aR8JB7wm"
   else
     reference=$GLM_PRICE_REFERENCE
@@ -332,7 +341,7 @@ while (( pos < ${#arms[@]} )); do
   arm=${arms[pos]}
   if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then
     extra=$("$py" -c 'import sys; from glm53_matrix import SLOT_BUDGETS; print(SLOT_BUDGETS[sys.argv[1]])' "$arm")
-    if [[ $arm != vanilla && -z ${GLM_SPLIT_INDEX_REFERENCE:-} ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
+    if [[ $arm != vanilla && -z ${GLM_SPLIT_INDEX_REFERENCE:-} && -z ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then "$py" scripts/sm100/glm53_matrix.py plan "$root" --extra "$extra"; fi
   fi
   echo "$(date -Is) $arm model weight readahead"
   "$base" - "$GLM_MODEL" <<'WARM'
@@ -433,6 +442,7 @@ WARM
   retry=0
 done
 if [[ $performance_pair == 1 ]]; then
+  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && $cohort_rc != 0 ]]; then exit "$cohort_rc"; fi
   "$py" scripts/sm100/glm53_matrix.py report "$root"
   exit "$cohort_rc"
 fi
