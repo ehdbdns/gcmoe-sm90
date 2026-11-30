@@ -720,8 +720,9 @@ if __name__ == "__main__":
                     if FAST_GRID else PAIR_ARMS)
         if not measured or (FAST_GRID and not SELF_ROUTE and measured[0] != "vanilla"):
             raise ValueError("missing fresh native result")
-        if CANONICAL_PAIR and measured != PAIR_ARMS:
-            raise ValueError("both fresh ECO8 measurements are required")
+        recovered_control_only = (measured == ("eco8",) and (root / "canonical-control.json").is_file())
+        if CANONICAL_PAIR and measured != PAIR_ARMS and not recovered_control_only:
+            raise ValueError("canonical comparison requires both measured arms")
         reduce(root, measured)
         from eco_trace import export
         for arm in measured:
@@ -729,11 +730,11 @@ if __name__ == "__main__":
                 export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
         if FAST_GRID and "eco8" in measured:
             from glm53_split_index import check_dispatch_pair_samples
-            check_dispatch_pair_samples(root, PAIR_ARMS if CANONICAL_PAIR else ("eco8",), LAYERS)
-            if CANONICAL_PAIR:
+            check_dispatch_pair_samples(root, measured if CANONICAL_PAIR else ("eco8",), LAYERS)
+            if CANONICAL_PAIR and measured == PAIR_ARMS:
                 from glm53_self_route import canonical_report
                 canonical_report(root)
-            elif SELF_ROUTE:
+            elif SELF_ROUTE and not CANONICAL_PAIR:
                 from glm53_self_route import report
                 report(root)
         if DISPATCH_PAIR or PEAK_TWO:

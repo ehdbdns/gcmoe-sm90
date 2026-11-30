@@ -1,6 +1,7 @@
 """Stage the completed BS64 bank and compare one receiver-self-route ECO8 run."""
 import argparse
 import csv
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -36,6 +37,39 @@ def stage(root, source):
     # The reducer needs the original stream slices and setup, never its GPU run.
     (root / "vanilla").mkdir()
     shutil.copyfile(ARCHIVE / "vanilla/result.json", root / "vanilla/result.json")
+
+
+def file_digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def reuse_control(root, source):
+    # This receipt identifies the successful arm of the interrupted pair.
+    archived = ARCHIVE.parent / "formal.b64-0RI5xmbt" / "receipt.json"
+    receipt = read_json(archived)
+    if (source / "revision").read_text().strip() != receipt["revision"] or receipt["complete_arms"] != ["eco8"]:
+        raise ValueError("unexpected completed control revision or arm")
+    for name in ["placement-extra8.npy", "prompts.json", "tokens.json",
+                 *(f"{phase}-reference-{rank}.pt" for phase in ("stats", "measure") for rank in range(8))]:
+        old, staged = source / name, root / name
+        if not old.samefile(staged) and file_digest(old) != file_digest(staged):
+            raise ValueError(f"control used different inputs: {name}")
+    (root / "eco8").mkdir()
+    for item in receipt["files"]:
+        name = Path(item["path"])
+        if name.parts[0] != "eco8":
+            continue
+        src, dst = source / name, root / name
+        if src.stat().st_size != item["bytes"] or ("sha256" in item and file_digest(src) != item["sha256"]):
+            raise ValueError(f"archived control file differs: {name}")
+        # The reducer generates new Perfetto exports beside these inputs.
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    (root / "canonical-control.json").write_text(json.dumps({
+        "reused_arm": "eco8", "private_results": str(source), "revision": receipt["revision"],
+        "receipt": str(archived.relative_to(ARCHIVE.parents[2])), "scheduled_gpu_arms": ["eco8_canonical"],
+    }, indent=2) + "\n")
 
 
 def sample_evidence(root):
@@ -154,8 +188,9 @@ def canonical_report(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("stage",))
+    parser.add_argument("action", choices=("stage", "reuse-control"))
     parser.add_argument("root", type=Path)
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
-    stage(args.root.resolve(), args.source.resolve())
+    action = stage if args.action == "stage" else reuse_control
+    action(args.root.resolve(), args.source.resolve())

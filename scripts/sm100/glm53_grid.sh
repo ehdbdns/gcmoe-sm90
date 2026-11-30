@@ -13,6 +13,9 @@ case "$native32" in
   --fast-grid) sizes=(64 128 256) ;;
   --*) echo "Unknown grid mode: $native32" >&2; exit 2 ;;
 esac
+if (( $# > 2 )) && [[ $# != 3 || $native32 != --canonical-pair-bs64 ]]; then
+  echo 'A completed control directory is supported only for the BS64 canonical pair.' >&2; exit 2
+fi
 status=0
 for b in "${sizes[@]}"; do
   index="$grid/job-$b"
@@ -44,6 +47,7 @@ for b in "${sizes[@]}"; do
       args=(--fast-grid "$b")
       if [[ $native32 == --self-route-bs64 || $native32 == --canonical-pair-bs64 ]]; then
         args=("$native32" "${GLM_BS64_HISTORY:-$(dirname "$grid")/formal.b64-fjrShEpV/results}")
+        if [[ $# == 3 ]]; then args+=("$3"); fi
       fi
       if ! bash "$repo/scripts/sm100/glm53_execute.sh" "$job" "${args[@]}"; then
         if [[ -s $dest/receipt.json && ! -s $job/published-sha ]]; then

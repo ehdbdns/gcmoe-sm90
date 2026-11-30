@@ -222,6 +222,10 @@ if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
   arms=(eco8)
   if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then arms+=(eco8_canonical); fi
   "$py" scripts/sm100/glm53_self_route.py stage "$root" "$GLM_SELF_ROUTE_REFERENCE"
+  if [[ -n ${GLM_CANONICAL_CONTROL:-} ]]; then
+    "$py" scripts/sm100/glm53_self_route.py reuse-control "$root" "$GLM_CANONICAL_CONTROL"
+    arms=(eco8_canonical)
+  fi
 elif [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   arms=(vanilla rr eco8)
   "$py" scripts/sm100/glm53_matrix.py prepare "$root"
@@ -451,7 +455,9 @@ WARM
   retry=0
 done
 if [[ $performance_pair == 1 ]]; then
-  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && $cohort_rc != 0 ]]; then exit "$cohort_rc"; fi
+  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} && $cohort_rc != 0 && ! -s "$root/canonical-control.json" ]]; then
+    exit "$cohort_rc"
+  fi
   "$py" scripts/sm100/glm53_matrix.py report "$root"
   exit "$cohort_rc"
 fi

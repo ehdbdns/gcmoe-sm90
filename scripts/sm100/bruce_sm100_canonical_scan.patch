@@ -55,7 +55,7 @@ index 393c30e..1a70664 100644
          out["quota"] = buf.buffer.narrow(0, quota, slots * 4).view(torch.int32).clone()
      if buf.trace_capacity:
 diff --git a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
-index 489c729..106709c 100644
+index 489c729..cd62f98 100644
 --- a/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
 +++ b/gc_moe/impls/sm100_fp8_fp4_gc_moe.py
 @@ -55,7 +55,7 @@ from ..ptx.ld_st import (
@@ -208,7 +208,11 @@ index 489c729..106709c 100644
 -                        pos = (gen * Uint32(self.local_experts) + Uint32(tid)) * Uint32(self.num_ranks) + src
 -                        st_global_u64(signals.iterator + SIGNAL_OFFSETS['expert_recv_count'] // 4 +
 -                                      pos * Uint32(2), Uint64(total))
--                    cute.arch.sync_threads()
++                        slot = Uint32(tid)
++                        count = expert_token_count[Uint32(phy2log_smem[slot])]
++                        pos = gen * Uint32(self.num_ranks * self.local_experts * 2) + slot * Uint32(self.num_ranks) + src
++                        signals[SIGNAL_OFFSETS['expert_recv_count'] // 4 + pos] = count
+                     cute.arch.sync_threads()
 -                    for step in cutlass.range_constexpr(steps):
 -                        slot = slots[step]
 -                        if slot < Uint32(self.local_experts):
@@ -217,11 +221,7 @@ index 489c729..106709c 100644
 -                            row = (slot * Uint32(self.num_ranks) + src) * Uint32(self.capacity)
 -                            source_idx[row + ordinal] = chunk * Uint32(32) + lane
 -                if cutlass.const_expr(self.trace_offset != 0):
-+                        slot = Uint32(tid)
-+                        count = expert_token_count[Uint32(phy2log_smem[slot])]
-+                        pos = gen * Uint32(self.num_ranks * self.local_experts * 2) + slot * Uint32(self.num_ranks) + src
-+                        signals[SIGNAL_OFFSETS['expert_recv_count'] // 4 + pos] = count
-                     cute.arch.sync_threads()
+-                    cute.arch.sync_threads()
 -                    if tid == 0:
 -                        self._measurement(signals, 22, read_globaltimer(), False)
 +                    if tid < self.local_experts:
@@ -279,11 +279,11 @@ index 489c729..106709c 100644
                      expert_counts, token_idx, current_expert, expert_start,
                      expert_end, pool_block_offset, lane, self.local_experts,
                      self.block_m)
-+            owner_rows = source_idx.iterator
++            owner_rows_addr = Uint64(source_idx.iterator.toint())
              acquired_sources = Uint64(0)
              eco_peel_start = Uint32(0)
              while current_expert < Int32(self.local_experts):
-@@ -1324,15 +1325,34 @@ class GCMoERoleKernel:
+@@ -1324,15 +1325,33 @@ class GCMoERoleKernel:
                              eco_peel_start = Uint32(signals[(self.eco_base + ECO_SIGNAL_OFFSETS['eco_quota_start']) // 4 +
                                                              rank_idx * Uint32(self.local_experts) +
                                                              Uint32(current_expert)])
@@ -292,9 +292,8 @@ index 489c729..106709c 100644
 +                            owner_rank = owner // Uint32(self.local_experts)
 +                            owner_slot = owner % Uint32(self.local_experts)
 +                            peer = mapped_peer_base(peer_ptrs, owner_rank, self.num_ranks)
-+                            owner_rows = cute.make_ptr(Uint32, peer + Uint64(SIGNAL_OFFSETS['size']) +
-+                                Uint64(owner_slot) * Uint64(self.num_ranks * self.capacity * 4),
-+                                cute.AddressSpace.gmem, assumed_align=16)
++                            owner_rows_addr = (peer + Uint64(SIGNAL_OFFSETS['size']) +
++                                               Uint64(owner_slot) * Uint64(self.num_ranks * self.capacity * 4))
 +                            if Uint32(current_expert) >= eco_num_fixed:
 +                                owner_sum = cute.make_ptr(Uint64, peer + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
 +                                    Uint64(gen * Uint32(self.local_experts) + owner_slot) * Uint64(8),
@@ -322,13 +321,14 @@ index 489c729..106709c 100644
                                  else:
                                      stored_rank_count[wave] = self._eco_table_count(
                                          signals, gen, source_rank, slot_expert, eco_tag)
-@@ -1451,8 +1471,11 @@ class GCMoERoleKernel:
+@@ -1451,8 +1470,12 @@ class GCMoERoleKernel:
                                      pass
                              cute.arch.sync_warp()
                              acquired_sources |= bit
 -                token_topk = source_idx[(Uint32(current_expert) * Uint32(self.num_ranks) +
 -                                         src_rank) * Uint32(self.capacity) + src_slot]
 +                if cutlass.const_expr(self.self_route):
++                    owner_rows = cute.make_ptr(Uint32, owner_rows_addr, cute.AddressSpace.gmem, assumed_align=4)
 +                    token_topk = ld_volatile_u32(owner_rows + src_rank * Uint32(self.capacity) + src_slot)
 +                else:
 +                    token_topk = source_idx[(Uint32(current_expert) * Uint32(self.num_ranks) +
