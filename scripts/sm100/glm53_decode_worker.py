@@ -152,6 +152,8 @@ class Decode:
         self.shared_rows = self.rows // self.bm * 128 + tile_rows.remainder(32) * 4 + tile_rows // 32
         self.full_replays = 0
         self.setup_complete = False
+        if RAW_UPSTREAM:
+            self.upstream.prepare_graphs(self.buf, self.bank, self.maps, SOURCE)
 
     def place(self):
         from glm53_relocate import relocate
@@ -228,24 +230,20 @@ class Decode:
             buf.shared_l1_acts_sf.index_copy_(0, self.shared_rows, packed)
             buf.topk_idx[:SOURCE].copy_(ids)
             buf.topk_weights[:SOURCE].copy_(w)
-            routed, shared = self.bank[layer]
-            opts = {}
             if RAW_UPSTREAM:
-                opts = self.upstream.begin(self.maps[layer])
-            elif ARM == "eco":
-                opts.update(
-                    eco_meta=self.maps[layer][2], eco_state=self.maps[layer][3], eco_logical_experts=256
+                y = self.upstream.launch(layer)
+            else:
+                routed, shared = self.bank[layer]
+                opts = {}
+                if ARM == "eco":
+                    opts.update(
+                        eco_meta=self.maps[layer][2], eco_state=self.maps[layer][3], eco_logical_experts=256
+                    )
+                y = torch.empty_like(x)
+                fp8_fp4_gc_moe(
+                    y, *routed, buf, shared_l1_weights=shared[0], shared_l2_weights=shared[1],
+                    shared_recipe=(1, 128, 128), **opts,
                 )
-            y = torch.empty_like(x)
-            fp8_fp4_gc_moe(
-                y,
-                *routed,
-                buf,
-                shared_l1_weights=shared[0],
-                shared_l2_weights=shared[1],
-                shared_recipe=(1, 128, 128),
-                **opts,
-            )
             if RAW_UPSTREAM:
                 self.upstream.save(col, idx)
                 if layer in SAMPLE and torch.cuda.is_current_stream_capturing():

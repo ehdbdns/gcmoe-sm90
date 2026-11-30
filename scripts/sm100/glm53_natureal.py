@@ -50,6 +50,8 @@ class UpstreamTelemetry:
         self.counts = torch.empty((1001, 75, slots), device="cuda", dtype=torch.int32)
         self.ticks = torch.empty((1001, 75, 4), device="cuda", dtype=torch.int32)
         self.lean = []
+        self.calls = {}
+        self.captured = set()
 
     def prepare(self, row):
         import torch
@@ -59,11 +61,49 @@ class UpstreamTelemetry:
         self.lean.append(eligible)
         return torch.from_numpy(meta).cuda()
 
-    def begin(self, meta):
+    def prepare_graphs(self, buf, weights, metadata, tokens):
+        """Prepare the very same role arguments that the pristine public API launches."""
+        import torch
+        from gc_moe.apis.gc_moe import validate_call
+        from gc_moe.jit_kernels.impls.sm100_fp8_fp4_gc_moe import prepare_role_binaries
+        from gc_moe.runtime import gc_moe as runtime
+
+        if torch.cuda.is_current_stream_capturing() or self.calls:
+            raise RuntimeError("prepare each upstream cohort once before graph capture")
+        self.context = runtime.get_context(num_ranks=buf.group.size())
+        for layer, (routed, shared) in weights.items():
+            y = torch.empty((tokens, buf.hidden), device=self.stats.device, dtype=torch.bfloat16)
+            config = validate_call(y, *routed, buf, *shared, self.stats, recipe=(1, 1, 32),
+                                   activation="swiglu", activation_clamp=None, fast_math=True,
+                                   shared_recipe=(1, 128, 128), activation_alpha=None, block_m_experts=256)
+            binaries, args = prepare_role_binaries(
+                config, y, *routed, buf._for_call(config.shared_experts), *shared, self.stats,
+                self.context, eco_meta=metadata[layer], eco_state=None, eco_logical_experts=256)
+            # The output address participates in _child_key. Keep y and its exact
+            # arguments alive through eager warmup, outer capture and every replay.
+            packed = tuple(runtime._KernelArgs(values) for values in args)
+            key = runtime._child_key(binaries, packed)
+            with runtime._LIBRARY_LOCK:
+                if key in self.context.graphs:
+                    raise RuntimeError(f"duplicate child graph for layer {layer}")
+                child = runtime._ChildGraph(self.context, binaries, packed)
+                self.context.graphs[key] = child
+            self.calls[layer] = (y, binaries, args, key)
+        print(f"[Natureal] rank={buf.rank_idx} preinstantiated {len(self.calls)} layer graphs", flush=True)
+
+    def launch(self, layer):
+        import torch
+
+        y, binaries, args, key = self.calls[layer]
+        if self.context.graphs[key].executable is None:
+            raise RuntimeError(f"unprepared upstream graph for layer {layer}")
         self.rows.zero_()
         self.stats.zero_()
-        return dict(eco_meta=meta, eco_logical_experts=256, eco_state=None,
-                    cumulative_local_expert_recv_stats=self.stats)
+        # The upstream launcher appends the cached child node when capturing.
+        self.context.launch(binaries, args)
+        if torch.cuda.is_current_stream_capturing():
+            self.captured.add(layer)
+        return y
 
     def save(self, layer, idx):
         import torch
@@ -88,6 +128,7 @@ class UpstreamTelemetry:
                     dispatch_sms=ctx.dispatch_sms, compute_sms=ctx.compute_sms,
                     unit=eco_unit_config(8, state.bm, 64, 64), lean_layers=sum(self.lean),
                     layers=len(self.lean), stock_uva_bytes=stock_uva,
+                    prepared_layers=sorted(self.calls), captured_layers=sorted(self.captured),
                     settings={k:v for k,v in os.environ.items() if k.startswith("GC_MOE_")})
 
     def archive(self, folder, rank):
@@ -101,6 +142,9 @@ def verify_setup(workers):
     for w in workers:
         if (w["block_m"], w["slots"], w["layers"], w["unit"][-1], w["kernel_revision"]) != (32,40,75,1,SHA):
             raise ValueError(f"upstream setup mismatch on rank {w['rank']}")
+        layers = list(range(3, 78))
+        if w["prepared_layers"] != layers or w["captured_layers"] != layers:
+            raise ValueError(f"incomplete full-graph capture on rank {w['rank']}")
         if w["loaded_roles"] != [1,2,3]:
             raise ValueError(f"unexpected upstream roles {w['loaded_roles']}")
 
