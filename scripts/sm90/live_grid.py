@@ -41,9 +41,10 @@ def run(folder):
     total = 8 * size
     arm = os.environ["GC_MOE_MATRIX_ARM"]
     chunk = int(os.environ["MAX_BATCHED"])
+    compact = os.getenv("SM90_MAIN_TABLE_ONLY") == "1" and size >= 512
     if size >= 256:
         records = [p for path in DATASET.split(",") for p in _read_prompts(path, 256, 2048)]
-        prompts = short_prompts(records, total)
+        prompts = short_prompts(records, total, width=8 if compact else 32)
     else:
         prompts = select_decode_prompts(total, 256, 2048)
     if len(set(map(tuple, prompts))) != total:
@@ -108,6 +109,9 @@ def run(folder):
     meta = dict(bs_per_rank=size, global_streams=total, arm=arm, setup=engine.collective_rpc("_gc_live_setup"),
                 prompt_min=min(map(len, prompts)), prompt_max=max(map(len, prompts)), segments=[],
                 kv_tokens=engine.engine_core.engine_core.vllm_config.cache_config.kv_cache_size_tokens)
+    if os.getenv("SM90_MAIN_TABLE_ONLY") == "1":
+        meta.update(main_table_only=True, source_capacity=int(os.environ["GC_MOE_CAPACITY"]),
+                    gpu_utilization=float(os.environ["GPU_UTIL"]), nccl_ib_disable=os.getenv("NCCL_IB_DISABLE"))
     if os.getenv("SM90_REPLICA_PAIR") == "1":
         import hashlib
         meta["prompts_sha256"] = hashlib.sha256(json.dumps(prompts, separators=(",", ":")).encode()).hexdigest()
@@ -169,7 +173,7 @@ def run(folder):
     with (folder/"run.json.tmp").open("w") as f:
         json.dump(meta, f, indent=2)
     (folder/"run.json.tmp").replace(folder/"run.json")
-    if "variant" in meta:
+    if "variant" in meta and os.getenv("SM90_MAIN_TABLE_ONLY") != "1":
         # The timed row is durable before the extra decode. Sample the resident
         # cohort if possible, or refresh once on the same placement and batch.
         for attempt in range(2):

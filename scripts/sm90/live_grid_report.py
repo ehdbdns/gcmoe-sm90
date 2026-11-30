@@ -29,6 +29,12 @@ def summarize(directory):
         if (setup["rank"] != r or setup["slots"] != 48 + extra or setup["m"] != m
                 or geo["2"] != [144 if m <= 32 else 72, 384] or "4" not in geo or "8" not in geo):
             raise ValueError(f"unexpected rank {r} setup: {setup}")
+        if run.get("main_table_only"):
+            if (setup["static_replicas"] != (arm == "eco") or setup["self_route"]
+                    or setup["dispatch_tables"] or setup["eager_combine"]
+                    or setup["capacity"] != run["source_capacity"]
+                    or (size >= 512 and setup["capacity"] != size)):
+                raise ValueError(f"wrong H20 main-table setup on rank {r}")
         if "variant" in run:
             expected_order = [4, 9, 5, 1, 8, 2, 3] if arm == "eco" else [4, 1, 8, 2, 3]
             if setup["launch_order"] != expected_order or (arm == "eco" and (

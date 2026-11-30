@@ -294,6 +294,7 @@ class SM90GCMoERoleKernel:
         if not 0 <= self.second_min_gain < (1 << 20):
             raise ValueError("second peak move minimum gain must fit the 20-bit price field")
         self.ready_clocks = layout.ready_clocks
+        self.ready_timing = self.ready_clocks and not layout.main_table_only
         if self.peak_move and (self.ranks != 8 or self.physical // 8 * self.eco_max_copies > 512
                                or self.fine_auction or self.eco_costfn or self.eco_blocks_only or self.eco_tokens_only
                                or not (0 <= self.eco_wb and 0 <= self.eco_wa and self.max_m + self.eco_wb + self.eco_wa < 1 << 20)):
@@ -1496,7 +1497,7 @@ class SM90GCMoERoleKernel:
         # Must come AFTER `epoch` is read: the row is (epoch - 1) % n_layers.
         state = self._eco_state_ptr(base, epoch)
         plan_start = Uint64(0)
-        if cutlass.const_expr(self.ready_clocks):
+        if cutlass.const_expr(self.ready_timing):
             if tid == 0:
                 plan_start = read_globaltimer()
 
@@ -1778,7 +1779,7 @@ class SM90GCMoERoleKernel:
         # lets the peers start pulling while this CTA is still inside the plan,
         # and the layer never completes (observed: stuck at Iteration 0 with
         # the GPUs at 100% for 15 min). All the plan's work must finish first.
-        if cutlass.const_expr(self.eco_trace):
+        if cutlass.const_expr(self.eco_trace or self.long_cost):
             if not cutlass.const_expr(self.peak_move):
                 self._eco_rank_time(slab, self.eco_quota_off, self.eco_T_off)
             if tid == Uint32(0):
@@ -1786,9 +1787,10 @@ class SM90GCMoERoleKernel:
                     long_row = self._long_row(base, epoch)
                     long_row[4] = Uint64(epoch)
                     long_row[5] = Uint64(self._eco_s(slab, self.eco_T_off, rank))
-                for _r in cutlass.range_constexpr(self.ranks):
-                    self._pull_tl_write_raw(base, epoch, Uint32(24) + Uint32(_r),
-                                            Uint32(self._eco_s(slab, self.eco_T_off, Uint32(_r))))
+                if cutlass.const_expr(self.eco_trace):
+                    for _r in cutlass.range_constexpr(self.ranks):
+                        self._pull_tl_write_raw(base, epoch, Uint32(24) + Uint32(_r),
+                                                Uint32(self._eco_s(slab, self.eco_T_off, Uint32(_r))))
         cute.arch.sync_threads()
         fence_sys()
         if cutlass.const_expr(self.split_exchange):
@@ -1797,7 +1799,7 @@ class SM90GCMoERoleKernel:
             self._fine(base, epoch, 21, rank, Uint32(0), Uint32(0), Uint32(0))
             self._eco_trace(base, 5)   # [ECO-MEAS] quota + warm state published
             self._eco_tl_write(base, epoch, 7, read_globaltimer())     # plan_end
-            if cutlass.const_expr(self.ready_clocks):
+            if cutlass.const_expr(self.ready_timing):
                 ready_record = self._ready_row(base, epoch)
                 ready_record[4] = read_globaltimer() - plan_start
             st_release_u32(ready + Uint32(1), epoch + Uint32(1), False)
@@ -5735,7 +5737,7 @@ class SM90GCMoERoleKernel:
             if block == 0 and tid < self.ranks:
                 # Push completion to each peer; consumers acquire local flags.
                 st_release_u32(self._field(Uint64(table[tid]), 'compute_ready', Uint32) + rank, epoch, True)
-                if cutlass.const_expr(self.ready_clocks):
+                if cutlass.const_expr(self.ready_timing):
                     if tid == 0:
                         ready_record = self._ready_row(base, epoch)
                         ready_record[0] = read_globaltimer()
@@ -5796,14 +5798,14 @@ class SM90GCMoERoleKernel:
                     out[0] = Uint32(0)
             if cutlass.const_expr(self.eager_combine):
                 if block == 0:
-                    if cutlass.const_expr(self.ready_clocks):
+                    if cutlass.const_expr(self.ready_timing):
                         if tid == 0:
                             retirement = self._ready_row(base, epoch)
                             retirement[1] = read_globaltimer()
                     if tid < self.ranks:
                         wait_epoch(self._field(base, 'compute_ready', Uint32) + tid, epoch, True)
                     sync_loader()
-                    if cutlass.const_expr(self.ready_clocks):
+                    if cutlass.const_expr(self.ready_timing):
                         if tid == 0:
                             retirement = self._ready_row(base, epoch)
                             retirement[2] = read_globaltimer()
@@ -5835,14 +5837,14 @@ class SM90GCMoERoleKernel:
                     if sampled != Uint32(0) and epoch == sampled + Uint32(self.n_layers - 1 - 8):
                         self._combine_check(base, y, tokens, epoch, block, math_tid)
             else:
-                if cutlass.const_expr(self.ready_clocks):
+                if cutlass.const_expr(self.ready_timing):
                     if block == 0 and math_tid == 0:
                         ready_record = self._ready_row(base, epoch)
                         ready_record[1] = read_globaltimer()
                 if math_tid < self.ranks:
                     wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
                 sync_math()
-                if cutlass.const_expr(self.ready_clocks):
+                if cutlass.const_expr(self.ready_timing):
                     if block == 0 and math_tid == 0:
                         ready_record = self._ready_row(base, epoch)
                         ready_record[2] = read_globaltimer()

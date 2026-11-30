@@ -70,7 +70,7 @@ def sample(directory, run):
     return dict(**info, ranks=result)
 
 
-def receipt(job, size, include_rr8=False):
+def receipt(job, size, include_rr8=False, main_table_only=False):
     dest = job / "receipts" / f"bs{size}"
     dest.mkdir(parents=True, exist_ok=True)
     for name in ("measurement.sha", "hardware.csv"):
@@ -93,6 +93,9 @@ def receipt(job, size, include_rr8=False):
                 raise ValueError(f"row identity mismatch in {src}")
             rows.append(row)
             item.update(status="OK", attempt=str((src / "finished").resolve()))
+            if main_table_only:
+                outcomes.append(item)
+                continue
             try:
                 diag = sample(src / "finished", json.loads((out / "run.json").read_text()))
             except (OSError, ValueError, KeyError) as exc:
@@ -114,6 +117,13 @@ def receipt(job, size, include_rr8=False):
             error = oom.read_text() if oom.is_file() else ""
             if log.is_file():
                 with log.open(errors="replace") as f:
+                    if main_table_only:
+                        for line in f:
+                            if any(key in line for key in ("OutOfMemoryError", "ValueError:", "RuntimeError:",
+                                                            "CUDA error", "NCCL WARN", "Segfault encountered")):
+                                error += line
+                                break
+                        f.seek(0)
                     error += "".join(deque(f, maxlen=45))
             if (src / "run.json").is_file():
                 error += "\nTimed data saved. Check the offline report in launcher.log.\n"
@@ -137,6 +147,9 @@ def receipt(job, size, include_rr8=False):
              f"测量版本 `{(dest/'measurement.sha').read_text().strip()}`。完整主表见同目录 main_table.csv。", "",
              f"| 臂 | 状态 | MoE µs/层 | 相对 EPLB1 |{rr8_header} 层 8 诊断 | 有单 CTA ≥10 µs 空挡的 rank 数 | 全 CTA 同时空闲最长 µs |",
              f"|---|---|---:|---:|{rr8_rule}---|---:|---:|"]
+    if main_table_only:
+        lines[-2:] = ["| 臂 | 状态 | MoE µs/层 | 相对 EPLB1 | 相对 EPLB8 |",
+                      "|---|---|---:|---:|---:|"]
     for item in outcomes:
         row = next((r for r in rows if r["arm"] == item["arm"]), None)
         moe = f'{row["moe_us"]:.3f}' if row else "—"
@@ -145,6 +158,9 @@ def receipt(job, size, include_rr8=False):
         if include_rr8:
             value = row.get("vs_rr8_pct") if row else None
             rr8_cell = f" {value:+.2f}% |" if value is not None else " — |"
+        if main_table_only:
+            lines.append(f'| {item["arm"]} | {item["status"]} | {moe} | {rel} |{rr8_cell}')
+            continue
         idle = f'{item["max_all_ctas_idle_us"]:.3f}' if item.get("sample") == "OK" else "—"
         affected = item.get("ranks_with_cta_gap_ge10us", "—")
         lines.append(f'| {item["arm"]} | {item["status"]} | {moe} | {rel} |{rr8_cell} {item.get("sample", "—")} | {affected} | {idle} |')
@@ -161,5 +177,6 @@ if __name__ == "__main__":
     parser.add_argument("job", type=Path)
     parser.add_argument("size", type=int)
     parser.add_argument("--include-rr8", action="store_true")
+    parser.add_argument("--main-table-only", action="store_true")
     args = parser.parse_args()
-    receipt(args.job, args.size, args.include_rr8)
+    receipt(args.job, args.size, args.include_rr8, args.main_table_only)

@@ -60,6 +60,7 @@ class SM90GCBufferLayout:
     fixed_route_order: bool = field(init=False)
     long_cost: bool = field(init=False)
     ready_clocks: bool = field(init=False)
+    main_table_only: bool = field(init=False)
     sample_source_rows: int = field(init=False)
     eplb_window: int = field(init=False)
     matrix: bool = field(init=False)
@@ -74,8 +75,10 @@ class SM90GCBufferLayout:
         width = int(os.environ.get('GC_MOE_ECO_MAX_COPIES', str(ranks))) if self.eco else 0
         if self.eco and not 1 <= width <= 32:
             raise ValueError('GC_MOE_ECO_MAX_COPIES must fit the 32-entry EcoMeta row')
+        main_table_only = os.getenv("SM90_MAIN_TABLE_ONLY") == "1"
+        object.__setattr__(self, "main_table_only", main_table_only)
         sample_rows = (int(os.environ["GC_MOE_SOURCE_BATCH"]) * ranks * topk
-                       if os.getenv("SM90_LIVE_24") == "1" else 0)
+                       if os.getenv("SM90_LIVE_24") == "1" and not main_table_only else 0)
         object.__setattr__(self, "sample_source_rows", sample_rows)
         object.__setattr__(self, 'n_layers', layers)
         object.__setattr__(self, 'eco_per_layer', self.eco and os.environ.get('GC_MOE_ECO_PER_LAYER', '1') == '1')
@@ -97,7 +100,7 @@ class SM90GCBufferLayout:
                            and os.getenv('SM90_MEASURE_BLOCK_RELEASE') == '1')
         matrix = bool(os.environ.get('GC_MOE_MATRIX_ARM'))
         object.__setattr__(self, 'matrix', matrix)
-        object.__setattr__(self, 'auction_granularity_audit', matrix and self.eco and
+        object.__setattr__(self, 'auction_granularity_audit', matrix and self.eco and not main_table_only and
                            bool(os.getenv('SM90_AUCTION_PAIR') == '1' or os.getenv('GC_MOE_SOURCE_BATCH')))
         collect_history = (
             matrix or (os.environ.get('GC_MOE_EPLB') == '1' and os.environ.get('GC_MOE_EPLB_NO_REARRANGE') != '1'
@@ -299,7 +302,7 @@ class SM90GCBufferLayout:
             reserve('eco_tl', (256 * 21,), 'int32', 4)
             reserve('eco_tl_ctr', (16,), 'int32', 4)
             reserve('eco_tl_step', (1,), 'int32', 4)
-        elif self.pull_trace:
+        elif self.pull_trace or self.long_cost:
             # [PHASES] The compute role needs a NON-STALE name for the call it
             # is serving: `header[0]` is captured once at kernel entry by a
             # resident CTA, so on every later call it still holds an old epoch

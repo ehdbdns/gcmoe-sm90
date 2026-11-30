@@ -7,17 +7,19 @@ peak_study=0
 second_study=0
 live24=0
 five_arms=0
+main_table=0
 rr8_only=0
 replica_pair=0
 self_route_pair=0
 dispatch_table_pair=0
 combine_port=0
 control_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --rr8-only ) && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
+if [[ $# == 3 && ( $2 == --live24 || $2 == --live30 || $2 == --main-table30 || $2 == --rr8-only ) && $3 =~ ^(32|64|128|256|512|1024)$ ]]; then
   sizes=("$3")
   arms=(vanilla rr eco8 eco12)
   live24=1
   if [[ $2 != --live24 ]]; then
+    if [[ $2 == --main-table30 ]]; then main_table=1; fi
     five_arms=1
     arms=(vanilla rr rr8 eco8 eco12)
     if [[ $2 == --rr8-only ]]; then rr8_only=1; arms=(rr8); fi
@@ -56,7 +58,7 @@ elif [[ $# == 2 && $2 == --second-peak ]]; then
   peak_study=1
   second_study=1
 elif [[ $# != 1 ]]; then
-  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --self-route-pair | --dispatch-table-pair | --combine-port HISTORICAL_STATIC_ARM | --live24|--live30|--rr8-only BS]' >&2; exit 2
+  echo 'usage: run_live_grid.sh JOB [--peak-study 128|256 | --second-peak | --static-replica-pair | --self-route-pair | --dispatch-table-pair | --combine-port HISTORICAL_STATIC_ARM | --live24|--live30|--main-table30|--rr8-only BS]' >&2; exit 2
 fi
 cd "$(git rev-parse --show-toplevel)"
 job=$(realpath -e "$1")
@@ -69,6 +71,7 @@ stamp="live15-peak2"
 if (( peak_study )); then stamp="peak-study-${sizes[0]}"; fi
 if (( second_study )); then stamp="second-peak-256"; fi
 if (( live24 )); then stamp="live24-shared-dispatch-plan"; fi
+if (( main_table )); then stamp="h20-main-table30-static"; fi
 if (( replica_pair )); then stamp="static-replicas-eco8-bs64"; fi
 if (( self_route_pair )); then stamp="self-route-eco8-bs64"; fi
 if (( dispatch_table_pair )); then stamp="dispatch-tables-eco8-bs64"; fi
@@ -109,6 +112,10 @@ export GC_MOE_MB_CLAIM=1 GC_MOE_SM90_PULL_TMA=1 GC_MOE_SM90_STREAM_M_BLOCKS=1 GC
 export GC_MOE_LONG_COST=1 GC_MOE_STEP_PROFILE=1 GC_MOE_ECO_TRACE=1 GC_MOE_PULL_TRACE=1 GC_MOE_FINE_TRACE=0
 export GC_MOE_IR_STEP=0 GC_MOE_LAYERS=40 GC_MOE_NO_PREFETCH=1 GC_MEASURE_LOAD=0
 if (( live24 )); then export SM90_LIVE_24=1 GC_MOE_SM90_SHARED_DISPATCH_PLAN=1; fi
+if (( main_table )); then
+  export SM90_MAIN_TABLE_ONLY=1 GC_MOE_ECO_TRACE=0 GC_MOE_PULL_TRACE=0 GC_MOE_STEP_PROFILE=0
+  export GC_MOE_SM90_STATIC_REPLICAS=1 GC_MOE_SM90_SELF_ROUTE=0 GC_MOE_SM90_DISPATCH_TABLES=0 GC_MOE_SM90_EAGER_COMBINE=0
+fi
 if (( replica_pair )); then
   export SM90_REPLICA_PAIR=1 SM90_REPLICA_BASE="$job/bs64/${arms[0]}/finished"
   export SM90_SELF_ROUTE_PAIR=$self_route_pair SM90_DISPATCH_TABLE_PAIR=$((dispatch_table_pair || combine_port))
@@ -164,12 +171,41 @@ acquire() {
     sleep 60
   done
 }
+
+run_attempt() {
+  attempt=$(mktemp -d "$dst/attempt-XXXXXXXX")
+  ln -sfn "$(basename "$attempt")" "$dst/last-attempt"
+  acquire
+  echo "$(date -Is) starting BS$size/rank $variant on eight idle H20s"
+  printf 'GPU_UTIL=%s\nNCCL_IB_DISABLE=%s\n' "$GPU_UTIL" "$NCCL_IB_DISABLE" > "$attempt/resources.env"
+  rc=0
+  if (( live24 )); then
+    # vLLM may leave workers after a CUDA OOM. Isolate this attempt so
+    # those workers cannot indefinitely block the next idle-GPU check.
+    set +m
+    setsid "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 &
+    arm_pid=$!
+    wait "$arm_pid" || rc=$?
+    if kill -0 -- "-$arm_pid" 2>/dev/null; then
+      kill -TERM -- "-$arm_pid" 2>/dev/null || true
+      for _ in {1..10}; do kill -0 -- "-$arm_pid" 2>/dev/null || break; sleep 1; done
+      kill -KILL -- "-$arm_pid" 2>/dev/null || true
+    fi
+  else
+    "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 || rc=$?
+  fi
+  flock -u 9
+  echo "$rc" > "$attempt/exit-code.txt"
+}
 bash scripts/warm_page_cache.sh "$MODEL" > "$job/weights.log" 2>&1
 for size in "${sizes[@]}"; do
   export GC_MOE_SOURCE_BATCH=$size GC_MOE_MATRIX_BS=$((8*size))
   export MAX_BATCHED=2048
   if (( GC_MOE_MATRIX_BS > MAX_BATCHED )); then export MAX_BATCHED=$GC_MOE_MATRIX_BS; fi
   export GC_MOE_CAPACITY=$MAX_BATCHED GC_MOE_BOUND=$MAX_BATCHED
+  if (( main_table && size >= 512 )); then
+    export SM90_LOCAL_WORKSPACE=1 GC_MOE_CAPACITY=$size GC_MOE_BOUND=$size
+  fi
   for variant in "${arms[@]}"; do
     arm=$variant
     if [[ $variant == rr8 ]]; then arm=rr; fi
@@ -181,6 +217,7 @@ for size in "${sizes[@]}"; do
       export GC_MOE_SM90_PEAK_MOVE=1
       if [[ $variant != eco_peak ]]; then export GC_MOE_SM90_PEAK_SECOND_MIN_GAIN=7; fi
     fi
+    if (( main_table )) && [[ $arm != eco ]]; then export GC_MOE_SM90_READY_CLOCKS=0; fi
     if (( replica_pair )); then
       arm=eco
       export GC_MOE_SM90_STATIC_REPLICAS=1 GC_MOE_SM90_SELF_ROUTE=0 GC_MOE_SM90_DISPATCH_TABLES=0
@@ -215,28 +252,33 @@ for size in "${sizes[@]}"; do
       if [[ $arm == eco ]]; then export GC_MOE_ECO=1 GC_MOE_EPLB_EXTRA_PER_RANK=8 GC_MOE_SM90_TAIL_L1=1; fi
       if [[ $variant == rr8 ]]; then export GC_MOE_EPLB_EXTRA_PER_RANK=8; fi
       if [[ $variant == eco12 ]]; then export GC_MOE_EPLB_EXTRA_PER_RANK=12; fi
-      attempt=$(mktemp -d "$dst/attempt-XXXXXXXX")
-      ln -sfn "$(basename "$attempt")" "$dst/last-attempt"
-      acquire
-      echo "$(date -Is) starting BS$size/rank $variant on eight idle H20s"
-      rc=0
-      if (( live24 )); then
-        # vLLM may leave workers after a CUDA OOM. Isolate this attempt so
-        # those workers cannot indefinitely block the next idle-GPU check.
-        set +m
-        setsid "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 &
-        arm_pid=$!
-        wait "$arm_pid" || rc=$?
-        if kill -0 -- "-$arm_pid" 2>/dev/null; then
-          kill -TERM -- "-$arm_pid" 2>/dev/null || true
-          for _ in {1..10}; do kill -0 -- "-$arm_pid" 2>/dev/null || break; sleep 1; done
-          kill -KILL -- "-$arm_pid" 2>/dev/null || true
+      resource_retry=0
+      transport_retry=0
+      if (( main_table )); then export GPU_UTIL=0.90 NCCL_IB_DISABLE=0; fi
+      while true; do
+        run_attempt
+        if (( rc == 0 )) || [[ -s $attempt/run.json ]]; then break; fi
+        if (( main_table && size >= 512 )); then
+          if (( ! resource_retry )); then
+            if grep -Eiq 'no available memory for (the )?cache blocks|prefill did not reach|KV cache.*(too small|insufficient)|larger than.*KV cache' "$attempt/runner.log"; then
+              export GPU_UTIL=0.94
+              resource_retry=1
+              continue
+            elif grep -Eiq 'OutOfMemoryError|CUDA out of memory|cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY' "$attempt/runner.log"; then
+              # Leave more workspace/headroom outside vLLM's KV reservation.
+              export GPU_UTIL=0.85
+              resource_retry=1
+              continue
+            fi
+          fi
+          if (( ! transport_retry )) && grep -Eq 'proxyProgressAsync|proxyServiceInitOp' "$attempt/runner.log"; then
+            export NCCL_IB_DISABLE=1
+            transport_retry=1
+            continue
+          fi
         fi
-      else
-        "$py" -u scripts/sm90/live_grid.py "$attempt" > "$attempt/runner.log" 2>&1 || rc=$?
-      fi
-      flock -u 9
-      echo "$rc" > "$attempt/exit-code.txt"
+        break
+      done
       if (( rc )); then
         echo "failed: $attempt/runner.log"
         if (( dispatch_table_pair || combine_port )) && [[ ! -s $attempt/sample.json ]]; then exit "$rc"; fi
@@ -268,6 +310,7 @@ if (( replica_pair )); then
 elif (( live24 )); then
   receipt_args=()
   if (( five_arms )); then receipt_args+=(--include-rr8); fi
+  if (( main_table )); then receipt_args+=(--main-table-only); fi
   CUDA_VISIBLE_DEVICES="" "$py" "$control_dir/live_bs_receipt.py" "$job" "${sizes[0]}" "${receipt_args[@]}"
 elif (( second_study )); then
   CUDA_VISIBLE_DEVICES="" "$py" scripts/sm90/live_headroom.py "$job" "$job/analysis" --second-peak

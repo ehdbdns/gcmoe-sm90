@@ -105,7 +105,7 @@ def register_live_rpc(worker, get_buffer):
             np.save(Path(directory) / f"plan-stages-r{buf.rank_idx}.npy", marks[:, 2:8].cpu().numpy())
         if buf.eco:
             data["auction"] = buf.auction_counts.index_select(0, idx).cpu().numpy()
-            if torch.count_nonzero(buf.auction_small.index_select(0, idx)).item():
+            if buf.layout.auction_granularity_audit and torch.count_nonzero(buf.auction_small.index_select(0, idx)).item():
                 raise ValueError("whole-block run accepted a sub-block bid")
         np.savez(Path(directory) / f"s{offset:04}-r{buf.rank_idx}.npz", **data)
         return True
@@ -183,6 +183,10 @@ def register_live_rpc(worker, get_buffer):
                    geometry=prepared_split_geometry(buf.layout, size), ready_clocks=buf.layout.ready_clocks)
         if os.getenv("SM90_LIVE_24") == "1":
             out["launch_order"] = list(out["geometry"])
+        if buf.layout.main_table_only:
+            out.update(static_replicas=buf.layout.static_replicas, self_route=buf.layout.self_route,
+                       dispatch_tables=buf.layout.dispatch_tables, eager_combine=buf.layout.eager_combine,
+                       capacity=buf.num_max_tokens_per_rank, workspace_bytes=buf.layout.nbytes)
         if hasattr(buf, "replica_pair"):
             if buf.layout.eager_combine:
                 out["eager_combine"] = True

@@ -825,13 +825,16 @@ class GCMoEExperts(mk.FusedMoEExpertsModular):
                 if len(_TRACE['n']) > 400:
                     _TRACE['n'].clear()
         local = int(os.getenv("GC_MOE_SOURCE_BATCH", "0"))
-        if local and tokens == local * 8:
+        full_source_batch = local and tokens == local * 8
+        shard_prefill = os.getenv("SM90_LOCAL_WORKSPACE") == "1" and local < tokens < local * 8
+        if full_source_batch or shard_prefill:
             from vllm.distributed import get_tp_group
             from source_batch import run_local_moe
+            batch = local if full_source_batch else (tokens + 7) // 8
             def run_rows(target, hidden, weights, ids):
-                self._run_into(target, packed, hidden, weights, ids, local)
-            run_local_moe(get_tp_group(), int(self._get_buffer().rank_idx), local,
-                          output, hidden_states, topk_weights, topk_ids, run_rows)
+                self._run_into(target, packed, hidden, weights, ids, batch, record_source=bool(full_source_batch))
+            run_local_moe(get_tp_group(), int(self._get_buffer().rank_idx), batch,
+                          output, hidden_states, topk_weights, topk_ids, run_rows, pad_tail=shard_prefill)
         else:
             self._run_into(output, packed, hidden_states, topk_weights, topk_ids, tokens,
                            record_source=not local)
