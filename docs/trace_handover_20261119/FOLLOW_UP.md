@@ -1,4 +1,8 @@
-# 当前 SM90 任务 · H20 ECO8 dispatch 两张表
+# 当前 SM90 任务 · H20 ECO8 combine
+
+每卡 64 条独立流，只新跑 combine 一臂，历史控制为 457.633 µs/层。回执写入 `REPLY_SM90_H20_EAGER_COMBINE.md`。[执行任务书](../trace_executor_20261119/SM90_H20_EAGER_COMBINE.md)
+
+# 已完成 · H20 ECO8 dispatch 两张表
 
 每卡 64 条独立流，两臂重测。回执写入 `REPLY_SM90_H20_DISPATCH_TABLES_PAIR.md`。[执行任务书](../trace_executor_20261119/SM90_H20_DISPATCH_TABLES_PAIR.md)
 
