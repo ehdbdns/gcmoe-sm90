@@ -231,6 +231,13 @@ def export(folder, prefix, *, check_quota=True):
             span("combine", "combine", clocks[12], finish)
             if eco:
                 span("plan", "ECO plan", clocks[15], clocks[16])
+            if "canonical_scan_ticks" in sample:
+                published, scanned, quota = map(int, sample["canonical_scan_ticks"])
+                if not (eco and clocks[0] <= published <= scanned <= finish and clocks[15] <= quota <= clocks[16]):
+                    raise ValueError("invalid owner scan or quota markers")
+                span("source index", "local canonical row scan", published, scanned)
+                overview.append(dict(ph="i", s="t", pid=rank, tid="source index",
+                                     name="replica quotas ready", ts=stamp(quota), args=common))
             if "self_route_ticks" in sample:
                 published, indexed, quota = map(int, sample["self_route_ticks"])
                 if not (eco and clocks[0] <= published <= indexed <= clocks[2]
@@ -254,7 +261,7 @@ def export(folder, prefix, *, check_quota=True):
                 if fixed is not None:
                     issued, seen = fixed
                     span("singleton receiver", "counts acquired to first singleton pull", seen, issued)
-                decoded = absolute(sample["events"], rank, stamp, common, "split_index_ticks" in sample or "self_route_ticks" in sample)
+                decoded = absolute(sample["events"], rank, stamp, common, any(k in sample for k in ("split_index_ticks", "self_route_ticks", "canonical_scan_ticks")))
                 overview.extend(dict(event) for event in decoded if event["tid"] == "dispatch counts")
                 detail.extend(decoded)
             ranks.append(dict(**common, slot_counts=counts.tolist(), block_m=bm, active=int((counts > 0).sum()),

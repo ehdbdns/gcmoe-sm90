@@ -25,11 +25,16 @@ if COUNT_FIRST:
     if not (SHARED_PREFETCH and PEAK_TWO) or ORDERED_START:
         raise ValueError("count-first requires the concurrent prefetch ECO8 base")
     PAIR_ARMS = ("eco8_count_first",)
+CANONICAL_PAIR = os.getenv("GLM_CANONICAL_PAIR") == "1"
 SELF_ROUTE = bool(os.getenv("GLM_SELF_ROUTE_REFERENCE"))
 if FAST_GRID:
     if PEAK_TWO or DISPATCH_PAIR or SHARED_PREFETCH or ORDERED_START or COUNT_FIRST:
         raise ValueError("select the three-arm grid independently of historical single-arm modes")
     PAIR_ARMS = ("eco8",) if SELF_ROUTE else ("vanilla", "rr", "eco8")
+if CANONICAL_PAIR:
+    if not (FAST_GRID and SELF_ROUTE):
+        raise ValueError("canonical pair requires BS64 history")
+    PAIR_ARMS = ("eco8", "eco8_canonical")
 LAYERS = (8, 20, 32)
 SOURCE = int(os.getenv("GLM_GRID_SOURCE", "32"))
 if SOURCE not in ((64, 128, 256) if FAST_GRID else (32, 64, 128)):
@@ -51,6 +56,8 @@ NATIVE32 = Path(__file__).resolve().parents[2] / "docs/sm100_megamoe/glm53_forma
 SLOT_BUDGETS = {"vanilla": 0, "rr": 1, "eco8": 8, "eco12": 12}
 if PEAK_TWO:
     SLOT_BUDGETS[PAIR_ARMS[0]] = 8
+if CANONICAL_PAIR:
+    SLOT_BUDGETS["eco8_canonical"] = 8
 if DISPATCH_PAIR:
     SLOT_BUDGETS["eco8_dispatch"] = 8
 
@@ -283,13 +290,15 @@ def arm_run(root, arm):
     if ORDERED_START:
         result["start_policy"] = "dispatch_epoch_then_shared_mma_then_plan"
     if FAST_GRID:
-        result.update(start_policy=("independent_roots_shared_l1_descriptor_prefetch" if arm == "eco8"
+        result.update(start_policy=("independent_roots_shared_l1_descriptor_prefetch" if arm.startswith("eco")
                                     else "native_shared_first"), segment_steps=SEGMENT_STEPS)
     if FAST_GRID or DISPATCH_PAIR or PEAK_TWO:
         # Verify the four graph roles, SM partition, trace level, BM and cost before timing.
         validate_refit_setup(arm, result["setup"])
-        if SELF_ROUTE and (arm != "eco8" or not all(w.get("self_route_active") for w in result["setup"])):
-            raise ValueError("the measured ECO8 graph must use receiver self-route on every rank")
+        if SELF_ROUTE:
+            expected_scan = arm == "eco8_canonical" if CANONICAL_PAIR else True
+            if any(w.get("self_route_active") is not expected_scan for w in result["setup"]):
+                raise ValueError(f"{arm}: unexpected dispatch binary on one or more ranks")
     if PERFORMANCE_PAIR:
         result["fairness_audit"] = "skipped"
         (folder / "setup.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -562,7 +571,7 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         }
         if os.getenv("GLM_REFIT4") == "1":
             row.update(bs=SOURCE, streams_per_source_rank=SOURCE, global_streams=BS,
-                       shared_first=not (FAST_GRID and arm == "eco8") and arm not in
+                       shared_first=not (FAST_GRID and arm.startswith("eco")) and arm not in
                        ("eco8_dispatch", "eco8_peak2", "eco8_prefetch", "eco8_count_first"))
         if os.getenv("GLM_GRID_SOURCE"):
             if not PERFORMANCE_PAIR:
@@ -627,14 +636,14 @@ def reduce(root, arms=ARMS, filename="main.csv"):
             phases[arm].update(
                 replay2_rank_timings={
                     layer: sample_times(root / arm / "perfetto", layer, eco=arm.startswith("eco"),
-                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR or PEAK_TWO or (FAST_GRID and arm == "eco8") else None,
+                                        placement=plan_rows[layer - 3].reshape(8, -1) if DISPATCH_PAIR or PEAK_TWO or (FAST_GRID and arm.startswith("eco")) else None,
                                         dispatch_counts=arm == "eco8_dispatch")
                     for layer in LAYERS},
                 slow_rank_dispatch_to_first_pull_us=np.take_along_axis(
                     clocks[..., 2] - clocks[..., 0], slow, axis=2).mean() / 1000,
                 peak_routed_us=(clocks[..., 7] - clocks[..., 4]).max(-1).mean() / 1000,
                 moe_us_by_50_steps=(span.max(-1) / 1000).reshape(20, 50, 75).mean((1, 2)).tolist())
-            if PEAK_TWO or (FAST_GRID and arm == "eco8"):
+            if PEAK_TWO or (FAST_GRID and arm.startswith("eco")):
                 from glm53_peak_repair import launch_metrics, repair_totals, routed_balance
                 phases[arm].update(routed_balance(routed), **launch_metrics(clocks))
                 row.update(repair_totals(root / arm))
@@ -649,7 +658,10 @@ def reduce(root, arms=ARMS, filename="main.csv"):
         refs.update({k: float(v["moe_us"]) for k, v in baseline_rows().items() if k in ("vanilla", "rr")})
     for row in summaries:
         if SELF_ROUTE:
-            row.update(self_route=True, comparison_source="historical formal.b64-fjrShEpV")
+            row.update(self_route=not CANONICAL_PAIR or row["arm"] == "eco8_canonical",
+                       comparison_source="historical formal.b64-fjrShEpV" if not CANONICAL_PAIR else "paired eco8")
+            if CANONICAL_PAIR:
+                row["vs_paired_eco8_pct"] = 100 * (row["moe_us"] / refs["eco8"] - 1)
         if FAST_GRID:
             row["segment_steps"] = SEGMENT_STEPS
             row["vs_native_pct"] = 100 * (row["moe_us"]/refs["vanilla"]-1)
@@ -708,6 +720,8 @@ if __name__ == "__main__":
                     if FAST_GRID else PAIR_ARMS)
         if not measured or (FAST_GRID and not SELF_ROUTE and measured[0] != "vanilla"):
             raise ValueError("missing fresh native result")
+        if CANONICAL_PAIR and measured != PAIR_ARMS:
+            raise ValueError("both fresh ECO8 measurements are required")
         reduce(root, measured)
         from eco_trace import export
         for arm in measured:
@@ -715,8 +729,11 @@ if __name__ == "__main__":
                 export(root / arm / "perfetto", f"step0002-layer{layer:02d}", check_quota=False)
         if FAST_GRID and "eco8" in measured:
             from glm53_split_index import check_dispatch_pair_samples
-            check_dispatch_pair_samples(root, ("eco8",), LAYERS)
-            if SELF_ROUTE:
+            check_dispatch_pair_samples(root, PAIR_ARMS if CANONICAL_PAIR else ("eco8",), LAYERS)
+            if CANONICAL_PAIR:
+                from glm53_self_route import canonical_report
+                canonical_report(root)
+            elif SELF_ROUTE:
                 from glm53_self_route import report
                 report(root)
         if DISPATCH_PAIR or PEAK_TWO:

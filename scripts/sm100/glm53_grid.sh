@@ -9,7 +9,7 @@ exec 7>"$grid/grid.lock"
 flock -n 7 || { echo "This grid is already being executed."; exit 75; }
 sizes=(32 64 128)
 case "$native32" in
-  --bs64-only|--self-route-bs64) sizes=(64) ;;
+  --bs64-only|--self-route-bs64|--canonical-pair-bs64) sizes=(64) ;;
   --fast-grid) sizes=(64 128 256) ;;
   --*) echo "Unknown grid mode: $native32" >&2; exit 2 ;;
 esac
@@ -36,14 +36,14 @@ for b in "${sizes[@]}"; do
     status=1
     continue
   else
-    if [[ $native32 == --bs64-only || $native32 == --self-route-bs64 ]]; then
+    if [[ $native32 == --bs64-only || $native32 == --self-route-bs64 || $native32 == --canonical-pair-bs64 ]]; then
       export GLM_MODEL=${GLM_MODEL:-/mnt/hf3fs/3fs/models/GLM-5.3-FP4Moe-FP8ue8m0}
       CUDA_VISIBLE_DEVICES='' python3 "$repo/scripts/sm100/glm53_wait_model.py" "$GLM_MODEL"
     fi
-    if [[ $native32 == --fast-grid || $native32 == --bs64-only || $native32 == --self-route-bs64 ]]; then
+    if [[ $native32 == --fast-grid || $native32 == --bs64-only || $native32 == --self-route-bs64 || $native32 == --canonical-pair-bs64 ]]; then
       args=(--fast-grid "$b")
-      if [[ $native32 == --self-route-bs64 ]]; then
-        args=(--self-route-bs64 "${GLM_BS64_HISTORY:-$(dirname "$grid")/formal.b64-fjrShEpV/results}")
+      if [[ $native32 == --self-route-bs64 || $native32 == --canonical-pair-bs64 ]]; then
+        args=("$native32" "${GLM_BS64_HISTORY:-$(dirname "$grid")/formal.b64-fjrShEpV/results}")
       fi
       if ! bash "$repo/scripts/sm100/glm53_execute.sh" "$job" "${args[@]}"; then
         if [[ -s $dest/receipt.json && ! -s $job/published-sha ]]; then

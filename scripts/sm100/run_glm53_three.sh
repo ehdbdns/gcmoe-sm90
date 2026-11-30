@@ -64,7 +64,11 @@ if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   apply_gc_patch "$root/eco-upstream" peak2
   apply_gc_patch "$root/eco-upstream" shared_prefetch
   apply_gc_patch "$root/eco-upstream" grid_prefetch
-  if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
+  if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then
+    cp -R "$root/eco-upstream" "$root/canonical-upstream"
+    apply_gc_patch "$root/canonical-upstream" self_route
+    apply_gc_patch "$root/canonical-upstream" canonical_scan
+  elif [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
     apply_gc_patch "$root/eco-upstream" self_route
     export GC_MOE_SM100_SELF_ROUTE=1
   fi
@@ -216,6 +220,7 @@ arms=(vanilla rr eco)
 if [[ ${GLM_SLOT_BUDGETS:-0} == 1 ]]; then arms=(vanilla rr eco8 eco12); fi
 if [[ -n ${GLM_SELF_ROUTE_REFERENCE:-} ]]; then
   arms=(eco8)
+  if [[ ${GLM_CANONICAL_PAIR:-0} == 1 ]]; then arms+=(eco8_canonical); fi
   "$py" scripts/sm100/glm53_self_route.py stage "$root" "$GLM_SELF_ROUTE_REFERENCE"
 elif [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
   arms=(vanilla rr eco8)
@@ -372,10 +377,14 @@ WARM
   log="$root/$arm-extra$extra-try$retry.log"
   arm_upstream="$root/upstream"
   if [[ $arm == eco* ]]; then arm_upstream="$root/eco-upstream"; fi
+  if [[ $arm == eco8_canonical ]]; then
+    arm_upstream="$root/canonical-upstream"
+    export GC_MOE_SM100_SELF_ROUTE=1
+  fi
   if [[ $arm == eco8_dispatch ]]; then arm_upstream="$root/dispatch-upstream"; fi
   if [[ ${GLM_FAST_GRID:-0} == 1 ]]; then
     export GC_MOE_SM100_SHARED_FIRST=1 GC_MOE_SM100_SHARED_PREFETCH=0
-    if [[ $arm == eco8 ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
+    if [[ $arm == eco8 || $arm == eco8_canonical ]]; then export GC_MOE_SM100_SHARED_FIRST=0 GC_MOE_SM100_SHARED_PREFETCH=1; fi
   fi
   PYTHONPATH="$arm_upstream:$repo/scripts/sm100:$repo/integration" \
     "$py" -u scripts/sm100/glm53_matrix.py "$arm" "$root" 2>&1 | tee "$log" || code=$?

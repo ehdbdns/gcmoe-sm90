@@ -54,10 +54,16 @@ def slot_tables(row):
     return row, inverse, counts
 
 
+def eco_meta(placement):
+    from gc_moe.eco.meta_sm100 import build_eco_meta_sm100
+    if LABEL == "eco8_canonical":
+        return build_eco_meta_sm100(placement, 8, 256, canonical_scan=True)
+    return build_eco_meta_sm100(placement, 8, 256)
+
+
 class Decode:
     def __init__(self, model):
         from gc_moe import get_block_m_for_gc_moe, get_symm_buffer_for_gc_moe
-        from gc_moe.eco.meta_sm100 import build_eco_meta_sm100
         from vllm.distributed import get_tp_group
         from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
 
@@ -99,8 +105,8 @@ class Decode:
             if ARM != "vanilla":
                 self.maps[layer] = [torch.as_tensor(a, device="cuda") for a in (inv, ct)]
             if ARM == "eco":
-                initial = build_eco_meta_sm100(row, 8, 256)
-                final = build_eco_meta_sm100(self.plan[layer - 3], 8, 256)
+                initial = eco_meta(row)
+                final = eco_meta(self.plan[layer - 3])
                 meta = torch.zeros(max(len(initial), len(final)), dtype=torch.int32, device="cuda")
                 meta[: len(initial)].copy_(torch.from_numpy(initial))
                 self.maps[layer] += [meta, torch.zeros(p + 256, dtype=torch.int16, device="cuda")]
@@ -139,8 +145,6 @@ class Decode:
     def place(self):
         from glm53_relocate import relocate
 
-        from gc_moe.eco.meta_sm100 import build_eco_meta_sm100
-
         for layer in LAYERS:
             row, inv, ct = slot_tables(self.plan[layer - 3])
             if not np.array_equal(row, self.plan[layer - 3]):
@@ -149,7 +153,7 @@ class Decode:
             for dst, src in zip(self.maps[layer][:2], (inv, ct)):
                 dst.copy_(torch.from_numpy(src))
             if ARM == "eco":
-                meta = build_eco_meta_sm100(row, 8, 256)
+                meta = eco_meta(row)
                 self.maps[layer][2][: len(meta)].copy_(torch.from_numpy(meta))
                 self.maps[layer][3].zero_()
 
@@ -337,7 +341,7 @@ class GlmWorker:
             "roles": ctx.ep8_roles,
             **({"count_first_active": ctx.last_count_first[0]} if COUNT_FIRST else {}),
             **({"shared_prefetch_active": ctx.last_compute_prefetch[0]} if SHARED_PREFETCH or (FAST_GRID and ARM == "eco") else {}),
-            **({"self_route_active": ctx.last_self_route} if os.getenv("GLM_SELF_ROUTE_REFERENCE") else {}),
+            **({"self_route_active": getattr(ctx, "last_self_route", False)} if os.getenv("GLM_SELF_ROUTE_REFERENCE") else {}),
             "trace_level": s.buf.trace_level,
             "stock_load_seconds": s.stock_load_seconds,
             "stock_expert_ids": s.stock_expert_ids,

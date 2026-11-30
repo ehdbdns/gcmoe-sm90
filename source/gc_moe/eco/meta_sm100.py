@@ -5,7 +5,7 @@ from .meta_sm90 import COPIES_WORDS_PER_EXPERT, K_EMPTY, build_eco_meta, reorder
 from .unit_ref import unit_section
 
 
-def build_eco_meta_sm100(phy, num_ranks, num_logical):
+def build_eco_meta_sm100(phy, num_ranks, num_logical, *, canonical_scan=False):
     core = build_eco_meta(phy, num_ranks, num_logical)
     ordered, _ = reorder_single_copy_first(phy, num_ranks)
     if not np.array_equal(ordered, phy):
@@ -16,6 +16,15 @@ def build_eco_meta_sm100(phy, num_ranks, num_logical):
     copies[copies == K_EMPTY] = 0xffff
     # The CUDA plan role uses int4 loads relative to meta + header[15].
     start = (len(core) + 3) // 4 * 4
+    sections = [core, np.zeros(start - len(core), np.int32)]
+    if canonical_scan:
+        if num_logical % 8 or len(core) != start:
+            raise ValueError("canonical scan requires aligned packed owner metadata")
+        # Upstream canon_pk16 uses bit 15 for replicated logical experts and the
+        # remaining bits for the first active physical slot in the installed placement.
+        row = copies.reshape(num_logical, 2 * COPIES_WORDS_PER_EXPERT)
+        owners = row[:, 0] | ((row[:, 1] < 0x8000).astype(np.uint16) << 15)
+        sections.append(owners.view(np.int32))
+        start += num_logical // 2
     core[15] = start
-    return np.concatenate((core, np.zeros(start - len(core), np.int32),
-                           unit_section(phy, num_ranks, num_logical)))
+    return np.concatenate([*sections, unit_section(phy, num_ranks, num_logical)])

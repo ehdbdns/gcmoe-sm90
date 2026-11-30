@@ -75,7 +75,8 @@ def collect(root, out, rc):
     arms = ("vanilla", "rr", "eco")
     if (root / "scheduled-arms.json").exists():
         arms = json.loads((root / "scheduled-arms.json").read_text())
-        if ((arms == ["eco8"] and os.getenv("GLM_SELF_ROUTE_REFERENCE"))
+        if ((arms == ["eco8", "eco8_canonical"] and os.getenv("GLM_CANONICAL_PAIR") == "1")
+                or (arms == ["eco8"] and os.getenv("GLM_SELF_ROUTE_REFERENCE"))
                 or (arms == ["vanilla", "rr", "eco8"] and os.getenv("GLM_FAST_GRID") == "1")
                 or (arms == ["eco8_count_first"] and os.getenv("GLM_COUNT_FIRST") == "1")
                 or (arms == ["eco8_prefetch"] and os.getenv("GLM_SHARED_PREFETCH") == "1")
@@ -88,7 +89,7 @@ def collect(root, out, rc):
         receipt["scheduled_arms"] = arms
         for path in root.glob("placement-extra*.npy"):
             shutil.copy2(path, out / path.name)
-    for item in ("self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
+    for item in ("canonical-pair.json", "self-route-comparison.json", "count-first.json", "prefetch-comparison.json", "start-order.json", "peak-comparison.json", "sampled-pulls.json", "pair-phases.json", "split-comparison.json", "scheduled-arms.json", "main.csv", "reference-main.csv", "placement.npy", "revision", "arch-proof.json", "deepgemm-proof.json",
                  "in-process-kv-revision", "resume.json", "resume-attempts.txt", "gpu-admission.csv", "launch-comparison.json"):
         if (root / item).is_file():
             shutil.copy2(root / item, out / item)

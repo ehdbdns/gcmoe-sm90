@@ -98,6 +98,60 @@ def report(root):
     (root / "self-route-comparison.json").write_text(json.dumps(comparison, indent=2) + "\n")
 
 
+def canonical_report(root):
+    arms = ("eco8", "eco8_canonical")
+    phases = read_json(root / "pair-phases.json")
+    coverage = read_json(root / "sampled-pulls.json")
+    with (root / "main.csv").open() as stream:
+        rows = {row["arm"]: row for row in csv.DictReader(stream)}
+    if set(rows) != set(arms) or set(phases) != set(arms):
+        raise ValueError("expected two newly measured ECO8 arms")
+    keys = ("moe_us", "slow_rank_dispatch_to_first_pull_us", "slow_rank_to_routed_us",
+            "slow_rank_routed_us", "slow_rank_tail_us", "peak_routed_us", "plan_rank_mean_us")
+    for arm in arms:
+        if (not np.isclose(float(rows[arm]["moe_us"]), phases[arm]["moe_us"]) or
+                any(coverage[arm][str(layer)] != 4096 for layer in LAYERS)):
+            raise ValueError(f"incomplete BS64 measurement: {arm}")
+    old, new = (phases[arm] for arm in arms)
+    delta = np.asarray(new["moe_us_by_50_steps"]) - old["moe_us_by_50_steps"]
+    if delta.shape != (20,):
+        raise ValueError("expected 20 corresponding 50-step windows")
+    layout = np.load(root / "placement-extra8.npy").reshape(75, 8, 40)
+    sampled = []
+    for layer in LAYERS:
+        placement = layout[layer - 3]
+        holders = np.stack([np.bincount(p, minlength=256) > 0 for p in placement])
+        for rank in range(8):
+            path = Path("perfetto") / f"step0002-layer{layer:02}-rank{rank}.npz"
+            with np.load(root / arms[0] / path) as control, np.load(root / arms[1] / path) as candidate:
+                if "split_index_ticks" not in control or "canonical_scan_ticks" not in candidate:
+                    raise ValueError("unexpected kernel trace signature")
+                np.testing.assert_array_equal(control["counts"], candidate["counts"])
+                np.testing.assert_array_equal(control["quota"], candidate["quota"])
+                pub, scan, quota = map(int, candidate["canonical_scan_ticks"])
+                ev = candidate["events"].view(np.uint32)
+                pulls = ev[ev[:, 2] == 10]
+                slots = pulls[:, 6]
+                counts = np.bincount(slots, minlength=40)
+                np.testing.assert_array_equal(counts, candidate["counts"])
+                rep_slots = holders.sum(0)[placement[rank]] > 1
+                np.testing.assert_array_equal(counts[rep_slots], candidate["quota"][rep_slots])
+                replicated = rep_slots[slots]
+                times = (pulls[:, 1].astype(np.int64) << 32) | pulls[:, 0]
+                if np.any(times[replicated] < quota):
+                    raise ValueError("replica pull before quota")
+                sampled.append(dict(layer=layer, rank=rank, scan_us=(scan - pub) / 1000,
+                    first_singleton_minus_quota_us=(int(times[~replicated].min()) - quota) / 1000
+                    if np.any(~replicated) else None,
+                    remote_owner_pulls=int(np.count_nonzero(holders.argmax(0)[placement[rank, slots]] != rank))))
+    out = dict(measured={arm: {key: phases[arm][key] for key in keys} for arm in arms},
+               candidate_minus_control_us={key: new[key] - old[key] for key in keys},
+               moe_change_pct=100 * (new["moe_us"] / old["moe_us"] - 1),
+               faster_windows=int((delta < 0).sum()), window_delta_us=delta.tolist(),
+               sampled_ranks=sampled)
+    (root / "canonical-pair.json").write_text(json.dumps(out, indent=2) + "\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("stage",))
